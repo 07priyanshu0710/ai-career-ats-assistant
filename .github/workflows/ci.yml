@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    env:
+      SECRET_KEY: ci-test-secret-key-at-least-32-chars-long
+      POSTGRES_PASSWORD: ci-test-postgres-password
+      MOCK_AI: "true"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements*.txt
+
+      - name: Install backend and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Verify Python dependencies
+        run: pip check
+
+      - name: Run backend test suite
+        run: pytest -q
+
+      - name: Verify single Alembic migration head
+        run: |
+          heads="$(alembic heads)"
+          echo "$heads"
+          test "$(echo "$heads" | wc -l)" -eq 1
+
+      - name: Validate shell scripts and Docker Compose configs
+        run: |
+          cp .env.example .env
+          bash -n deploy/backup.sh deploy/oci-setup.sh
+          docker compose -f docker-compose.prod.yml config --quiet
+          docker compose -f docker-compose.local.yml config --quiet
+          docker compose -f docker-compose.yml config --quiet
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build production frontend bundle
+        run: npm run build

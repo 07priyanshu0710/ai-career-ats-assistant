@@ -1,0 +1,89 @@
+# Standalone local Compose stack for office/laptop environments where Docker
+# bridge NAT/DNS is restricted by host firewall rules. Requires zero host
+# ufw, sysctl, or /etc/docker/daemon.json changes, while keeping PostgreSQL
+# (port 5435) and Qdrant (port 6333) isolated inside containers.
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: hiring_assistant_local_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-hiring_assistant}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-hiring_assistant}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "127.0.0.1:5435:5432"
+    volumes:
+      - postgres_local_data:/var/lib/postgresql/data
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: hiring_assistant_local_qdrant
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - qdrant_local_data:/qdrant/storage
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      network: host
+      args:
+        INSTALL_FASTEMBED: "true"
+    container_name: hiring_assistant_local_backend
+    restart: unless-stopped
+    network_mode: host
+    env_file: .env
+    environment:
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: 5435
+      QDRANT_HOST: 127.0.0.1
+      QDRANT_PORT: 6333
+      QDRANT_PATH: ""
+      FASTEMBED_CACHE_DIR: /var/cache/fastembed
+    command:
+      - sh
+      - -c
+      - "alembic upgrade head && exec uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1"
+    volumes:
+      - fastembed_local_cache:/var/cache/fastembed
+    depends_on:
+      db:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+
+  proxy:
+    build:
+      context: .
+      dockerfile: deploy/proxy.Dockerfile
+      network: host
+      args:
+        VITE_API_BASE: /api/v1
+    container_name: hiring_assistant_local_proxy
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      SITE_ADDRESS: ":8080"
+      BACKEND_UPSTREAM: "127.0.0.1:8000"
+    depends_on:
+      - backend
+
+volumes:
+  postgres_local_data:
+  qdrant_local_data:
+  fastembed_local_cache:

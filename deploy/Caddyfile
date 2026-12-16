@@ -1,0 +1,24 @@
+{$SITE_ADDRESS::80} {
+	encode gzip zstd
+
+	request_body {
+		max_size 12MB
+	}
+
+	@api_routes {
+		path /api/* /docs /docs/* /redoc /redoc/* /openapi.json /health /health/dependencies
+	}
+
+	handle @api_routes {
+		reverse_proxy {$BACKEND_UPSTREAM:backend:8000} {
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}
