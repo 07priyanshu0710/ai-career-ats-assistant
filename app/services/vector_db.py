@@ -1,14 +1,23 @@
+import math
+import re
 import threading
 import uuid
-from typing import List, Dict, Any, Tuple
+import zlib
+from collections import Counter
+from typing import Any, Dict, List, Tuple
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
+    Fusion,
+    FusionQuery,
     MatchValue,
     PayloadSchemaType,
     PointStruct,
+    Prefetch,
+    SparseVector,
+    SparseVectorParams,
     VectorParams,
 )
 from app.core.config import settings
@@ -16,10 +25,29 @@ from app.core.config import settings
 _shared_client: AsyncQdrantClient | None = None
 _client_lock = threading.Lock()
 _initialized_collections: set[tuple[int, str]] = set()
+_sparse_collections: set[tuple[int, str]] = set()
+_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9.+#/-]*")
 
 
 def clear_collection_cache() -> None:
     _initialized_collections.clear()
+    _sparse_collections.clear()
+
+
+def _text_to_sparse_vector(text: str) -> SparseVector:
+    """Encode text into a deterministic hashed sparse TF vector for Qdrant RRF."""
+    tokens = _TOKEN_RE.findall((text or "").lower())
+    counts: Dict[int, float] = {}
+    for tok, freq in Counter(t for t in tokens if len(t) >= 2).items():
+        idx = zlib.crc32(tok.encode("utf-8")) & 0x7FFFFFFF
+        counts[idx] = counts.get(idx, 0.0) + (1.0 + math.log(freq))
+    if not counts:
+        return SparseVector(indices=[], values=[])
+    ordered = sorted(counts.items())
+    return SparseVector(
+        indices=[idx for idx, _ in ordered],
+        values=[val for _, val in ordered],
+    )
 
 
 def _get_shared_client() -> AsyncQdrantClient:
@@ -53,6 +81,7 @@ async def close_client() -> None:
     """Closes the shared Qdrant client (called on app shutdown)."""
     global _shared_client
     _initialized_collections.clear()
+    _sparse_collections.clear()
     if _shared_client is not None:
         await _shared_client.close()
         _shared_client = None
@@ -77,7 +106,8 @@ class VectorDBService:
             if not exists:
                 await self.client.create_collection(
                     collection_name=collection_name,
-                    vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE)
+                    vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+                    sparse_vectors_config={"sparse": SparseVectorParams()},
                 )
             collection = await self.client.get_collection(collection_name)
             if exists:
@@ -88,6 +118,9 @@ class VectorDBService:
                         f"Qdrant collection '{collection_name}' has vector size {existing_size}, "
                         f"expected {vector_size} for the active embedding configuration."
                     )
+            sparse_cfg = getattr(getattr(getattr(collection, "config", None), "params", None), "sparse_vectors", None)
+            if (isinstance(sparse_cfg, dict) and "sparse" in sparse_cfg) or not exists:
+                _sparse_collections.add((id(self.client), collection_name))
             if "resume_id" not in (collection.payload_schema or {}):
                 await self.client.create_payload_index(
                     collection_name=collection_name,
@@ -118,32 +151,48 @@ class VectorDBService:
         cache_key = (id(self.client), collection_name)
         if cache_key not in _initialized_collections:
             await self.init_collection(collection_name)
-        points = []
-        for text, vector in chunks:
-            chunk_payload = {
-                **metadata,
-                "resume_id": resume_id,
-                "text": text
-            }
-            points.append(
-                PointStruct(
-                    id=str(uuid.uuid4()),
-                    vector=vector,
-                    payload=chunk_payload
+        point_ids = [str(uuid.uuid4()) for _ in chunks]
+
+        def _build_points(sparse_enabled: bool) -> List[PointStruct]:
+            built: List[PointStruct] = []
+            for point_id, (text, vector) in zip(point_ids, chunks):
+                chunk_payload = {
+                    **metadata,
+                    "resume_id": resume_id,
+                    "text": text,
+                }
+                point_vector: Any = (
+                    {"": vector, "sparse": _text_to_sparse_vector(text)}
+                    if sparse_enabled
+                    else vector
                 )
-            )
+                built.append(
+                    PointStruct(
+                        id=point_id,
+                        vector=point_vector,
+                        payload=chunk_payload,
+                    )
+                )
+            return built
+
+        use_sparse = cache_key in _sparse_collections
+        points = _build_points(use_sparse)
         try:
             await self.client.upsert(
                 collection_name=collection_name,
                 points=points
             )
+            return point_ids
         except Exception as e:
             if cache_key in _initialized_collections:
                 _initialized_collections.discard(cache_key)
                 try:
                     await self.init_collection(collection_name)
+                    refreshed_sparse = cache_key in _sparse_collections
+                    if refreshed_sparse != use_sparse:
+                        points = _build_points(refreshed_sparse)
                     await self.client.upsert(collection_name=collection_name, points=points)
-                    return
+                    return point_ids
                 except Exception as retry_err:
                     raise Exception(f"Failed to upsert chunks to Qdrant: {str(retry_err)}") from retry_err
             raise Exception(f"Failed to upsert chunks to Qdrant: {str(e)}")
@@ -151,7 +200,8 @@ class VectorDBService:
     async def delete_resume_points(
         self,
         resume_id: int,
-        collection_name: str = "resumes"
+        collection_name: str = "resumes",
+        exclude_ids: set[str] | None = None,
     ):
         """
         Deletes all vector points belonging to a resume (e.g. to clean up
@@ -182,7 +232,9 @@ class VectorDBService:
                 if getattr(exc, "status_code", None) == 404 or "not found" in msg or "doesn't exist" in msg:
                     return
                 raise
-            point_ids.extend(p.id for p in points)
+            for p in points:
+                if not exclude_ids or str(p.id) not in exclude_ids:
+                    point_ids.append(p.id)
             if next_offset is None:
                 break
             offset = next_offset
@@ -202,12 +254,12 @@ class VectorDBService:
         query_vector: List[float],
         limit: int = 5,
         resume_id: int | None = None,
-        collection_name: str = "resumes"
+        collection_name: str = "resumes",
+        query_text: str | None = None,
     ) -> List[Dict[str, Any]]:
         """
-        Queries Qdrant asynchronously for the closest semantic matches to the query vector.
-        Optionally filters results by `resume_id` payload field.
-        Returns a structured list containing matches, scores, and payloads.
+        Queries Qdrant asynchronously using hybrid dense+sparse RRF when supported,
+        falling back cleanly to dense cosine similarity on legacy collections.
         """
         query_filter = None
         if resume_id is not None:
@@ -220,12 +272,33 @@ class VectorDBService:
                 ]
             )
         try:
-            results = await self.client.query_points(
-                collection_name=collection_name,
-                query=query_vector,
-                query_filter=query_filter,
-                limit=limit
-            )
+            cache_key = (id(self.client), collection_name)
+            sparse_vec = _text_to_sparse_vector(query_text) if query_text else None
+            if (
+                query_text
+                and sparse_vec is not None
+                and sparse_vec.indices
+                and cache_key in _sparse_collections
+            ):
+                prefetch_limit = max(limit * 2, 10)
+                results = await self.client.query_points(
+                    collection_name=collection_name,
+                    prefetch=[
+                        Prefetch(query=query_vector, filter=query_filter, limit=prefetch_limit),
+                        Prefetch(query=sparse_vec, using="sparse", filter=query_filter, limit=prefetch_limit),
+                    ],
+                    query=FusionQuery(fusion=Fusion.RRF),
+                    limit=limit,
+                    with_payload=True,
+                )
+            else:
+                results = await self.client.query_points(
+                    collection_name=collection_name,
+                    query=query_vector,
+                    query_filter=query_filter,
+                    limit=limit,
+                    with_payload=True,
+                )
             return [
                 {
                     "id": hit.id,

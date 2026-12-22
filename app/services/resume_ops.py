@@ -12,6 +12,7 @@ from app.schemas.resume import (
     BulletOptimizationResponse,
     ResumeSchema,
 )
+from app.services.ats_diagnostics import compute_deterministic_ats_signals, compute_jd_overlap, merge_keywords
 
 logger = logging.getLogger(__name__)
 
@@ -20,9 +21,19 @@ def fallback_profile(email: str) -> dict[str, Any]:
     """Minimal profile used when the LLM returns unusable extraction output."""
     return {
         "name": email.split("@")[0].replace(".", " ").replace("_", " ").title(),
-        "contact": {"email": email, "phone": None, "location": None, "linkedin": None},
+        "summary": None,
+        "contact": {
+            "email": email,
+            "phone": None,
+            "location": None,
+            "linkedin": None,
+            "github": None,
+            "website": None,
+        },
         "education": [],
         "experience": [],
+        "projects": [],
+        "certifications": [],
         "skills": {"hard_skills": [], "soft_skills": []},
     }
 
@@ -59,7 +70,10 @@ async def read_bounded_upload(file: UploadFile, max_bytes: int, max_mb: int) -> 
 
 
 def parse_upload_ai_output(
-    json_output_str: str, fallback_email: str
+    json_output_str: str,
+    fallback_email: str,
+    raw_text: str = "",
+    layout_diagnostics: Dict[str, Any] | None = None,
 ) -> tuple[Dict[str, Any], Dict[str, Any] | None]:
     """Parse and validate upload extraction (and optional ATS feedback) with safe fallback."""
     ats_feedback: Dict[str, Any] | None = None
@@ -106,6 +120,16 @@ def parse_upload_ai_output(
     if not parsed_data.get("name") or str(parsed_data.get("name")).lower() in ("unknown", "null", "none"):
         parsed_data["name"] = fallback_email.split("@")[0].replace(".", " ").replace("_", " ").title()
 
+    if ats_feedback is not None:
+        det = compute_deterministic_ats_signals(
+            parsed_data=parsed_data,
+            raw_text=raw_text,
+            layout_diagnostics=layout_diagnostics,
+        )
+        # Always use server-computed deterministic signals so the LLM cannot override them.
+        ats_feedback["deterministic_score"] = det["deterministic_score"]
+        ats_feedback["parsability_warnings"] = det["parsability_warnings"]
+
     return parsed_data, ats_feedback
 
 
@@ -130,7 +154,12 @@ def order_batch_entries(items_raw: Any, count: int) -> List[Dict[str, Any]]:
     return list(items_raw)
 
 
-def parse_batch_jd_results(raw: str, cleaned_jds: List[str]) -> List[BatchJDMatchItem]:
+def parse_batch_jd_results(
+    raw: str,
+    cleaned_jds: List[str],
+    parsed_data: Dict[str, Any] | None = None,
+    raw_text: str = "",
+) -> List[BatchJDMatchItem]:
     """Parse and validate batch JD compatibility results."""
     parsed = extract_json(raw)
     items_raw = parsed.get("results") if isinstance(parsed, dict) else None
@@ -145,6 +174,13 @@ def parse_batch_jd_results(raw: str, cleaned_jds: List[str]) -> List[BatchJDMatc
         reasoning = str(entry.get("reasoning", "")).strip()
         if not reasoning:
             raise ValueError(f"Blank reasoning for JD index {idx}")
+        overlap = (
+            compute_jd_overlap(parsed_data, jd_text, raw_text=raw_text)
+            if parsed_data is not None
+            else {"matched_skills": [], "missing_keywords": [], "deterministic_score": None}
+        )
+        matched = merge_keywords(entry.get("matched_skills") or [], overlap["matched_skills"])
+        missing = merge_keywords(entry.get("missing_keywords") or [], overlap["missing_keywords"])
         preview = jd_text[:100] + ("..." if len(jd_text) > 100 else "")
         results.append(
             BatchJDMatchItem(
@@ -152,6 +188,9 @@ def parse_batch_jd_results(raw: str, cleaned_jds: List[str]) -> List[BatchJDMatc
                 job_description_preview=preview,
                 match_score=score,
                 evaluation_reasoning=reasoning,
+                deterministic_score=overlap["deterministic_score"],
+                matched_skills=matched,
+                missing_keywords=missing,
             )
         )
     return results

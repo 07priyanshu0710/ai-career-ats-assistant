@@ -5,11 +5,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
+from app.api.deps import get_current_user
 from app.core.rate_limit import RateLimiter, client_key, reject_if_limited
 from app.db.session import get_db
+from app.models.resume import Resume
 from app.models.user import User
 from app.schemas.user import UserCreate, UserResponse, Token
 from app.core.security import get_password_hash, verify_password, create_access_token
+from app.services.rag import clear_rag_cache
+from app.services.vector_db import VectorDBService
 
 router = APIRouter()
 
@@ -115,3 +119,34 @@ async def login(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Incorrect email or password",
     )
+
+
+@router.get("/me", response_model=UserResponse)
+async def get_me(current_user: User = Depends(get_current_user)):
+    """Return the authenticated candidate's account metadata."""
+    return UserResponse.model_validate(current_user)
+
+
+@router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_me(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete the authenticated account, all owned resumes, and their Qdrant vectors."""
+    resumes_result = await db.execute(select(Resume.id).where(Resume.user_id == current_user.id))
+    resume_ids = [row[0] for row in resumes_result.all()]
+    if resume_ids:
+        vector_db = VectorDBService()
+        for rid in resume_ids:
+            try:
+                await vector_db.delete_resume_points(resume_id=rid)
+            except Exception:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Account deletion is temporarily unavailable. Please try again later.",
+                )
+
+    await db.delete(current_user)
+    await db.commit()
+    clear_rag_cache()
+    return None

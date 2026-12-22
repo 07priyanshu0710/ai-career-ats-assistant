@@ -1,5 +1,6 @@
 import hashlib
 import logging
+from typing import Dict, List, Optional
 
 from app.core.ai.factory import get_llm_provider
 from app.core.ai.prompts import rag_chat_system_prompt, rag_chat_user_prompt, UNTRUSTED_DATA_WARNING
@@ -29,15 +30,19 @@ def _rag_cache_key(resume_id: int, query: str) -> str:
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
 
-def get_cached_rag_answer(resume_id: int | None, query: str) -> str | None:
-    if resume_id is None:
+def get_cached_rag_answer(
+    resume_id: int | None,
+    query: str,
+    history: Optional[List[Dict[str, str]]] = None,
+) -> str | None:
+    if resume_id is None or history:
         return None
     return _rag_cache.get(_rag_cache_key(resume_id, query))
 
 
 class RAGService:
     """
-    Coordinates semantic vector retrieval and context-grounded response generation.
+    Coordinates semantic + hybrid vector retrieval and context-grounded response generation.
     """
 
     def __init__(self):
@@ -48,16 +53,22 @@ class RAGService:
     async def answer_candidate_query(
         self,
         query: str,
-        limit: int = 3,
+        limit: int = 5,
         resume_id: int = None,
         raw_text: str | None = None,
+        history: Optional[List[Dict[str, str]]] = None,
+        candidate_summary: str | None = None,
     ) -> str:
         """
         Retrieves relevant vector chunks for a query and generates a grounded response.
-        Uses a bounded query cache and an optional short-resume direct-context fast path
-        to minimize external API calls on strict free-tier daily quotas.
+        Uses a bounded query cache, short-resume direct-context fast path, hybrid
+        dense+sparse Qdrant retrieval, and bounded multi-turn conversation history.
         """
-        cache_key = _rag_cache_key(resume_id, query) if resume_id is not None else None
+        cache_key = (
+            _rag_cache_key(resume_id, query)
+            if resume_id is not None and not history
+            else None
+        )
         if cache_key is not None:
             cached = _rag_cache.get(cache_key)
             if cached is not None:
@@ -80,11 +91,12 @@ class RAGService:
                     task_type="RETRIEVAL_QUERY",
                 )
 
-                # Query Qdrant for semantic matches within the specified resume
+                # Query Qdrant for hybrid/semantic matches within the specified resume
                 hits = await self.vector_db.search_resumes(
                     query_vector=query_vector,
                     limit=limit,
                     resume_id=resume_id,
+                    query_text=query,
                 )
             except Exception as exc:
                 logger.exception("Failed to retrieve resume context for chat")
@@ -106,8 +118,17 @@ class RAGService:
 
             context_string = "\n\n".join(context_blocks)
 
+        if candidate_summary and candidate_summary != "No profile evidence available.":
+            context_string = (
+                f"--- Structured Profile Overview ---\n{candidate_summary}\n\n{context_string}"
+            )
+
         system_prompt = rag_chat_system_prompt() + f"\n\n{UNTRUSTED_DATA_WARNING}"
-        user_prompt = rag_chat_user_prompt(context_string=context_string, query=query)
+        user_prompt = rag_chat_user_prompt(
+            context_string=context_string,
+            query=query,
+            history=history,
+        )
 
         try:
             answer = await self.llm.generate(prompt=user_prompt, system_prompt=system_prompt)

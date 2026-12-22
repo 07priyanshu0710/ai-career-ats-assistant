@@ -8,6 +8,33 @@ const INITIAL_MESSAGE = {
   text: 'Hello! I am your Career Advisor. Ask me anything about your uploaded resume, skills, experience, or interview preparation!'
 };
 
+function formatInline(text) {
+  const parts = [];
+  const tokenRe = /(\*\*.*?\*\*|`[^`]+`)/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.substring(lastIndex, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith('**')) {
+      parts.push(<strong key={match.index} className="text-white font-semibold">{token.slice(2, -2)}</strong>);
+    } else {
+      parts.push(
+        <code key={match.index} className="px-1 py-0.5 rounded bg-white/[0.08] font-mono text-[11px] text-accent-bright">
+          {token.slice(1, -1)}
+        </code>
+      );
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parts.push(text.substring(lastIndex));
+  }
+  return parts.length > 0 ? parts : text;
+}
+
 function FormattedMessage({ text }) {
   if (!text || !text.trim()) {
     return (
@@ -27,35 +54,25 @@ function FormattedMessage({ text }) {
       return;
     }
 
-    const parts = [];
-    let lastIndex = 0;
-    const regex = /\*\*(.*?)\*\*/g;
-    let match;
-
-    while ((match = regex.exec(trimmed)) !== null) {
-      if (match.index > lastIndex) {
-        parts.push(trimmed.substring(lastIndex, match.index));
-      }
-      parts.push(<strong key={match.index} className="text-white font-semibold">{match[1]}</strong>);
-      lastIndex = regex.lastIndex;
-    }
-    if (lastIndex < trimmed.length) {
-      parts.push(trimmed.substring(lastIndex));
-    }
-
-    const content = parts.length > 0 ? parts : trimmed;
-
-    if (/^(\d+\.|\-|\*)\s/.test(trimmed)) {
+    if (/^#{1,3}\s+/.test(trimmed)) {
+      const headingText = trimmed.replace(/^#{1,3}\s+/, '');
+      elements.push(
+        <h4 key={idx} className="text-xs font-semibold text-white mt-2 mb-0.5">
+          {formatInline(headingText)}
+        </h4>
+      );
+    } else if (/^(\d+\.|[-*•])\s+/.test(trimmed)) {
+      const itemText = trimmed.replace(/^(\d+\.|[-*•])\s+/, '');
       elements.push(
         <div key={idx} className="flex items-start gap-2 text-xs leading-relaxed text-foreground pl-1 my-0.5">
           <span className="text-accent mt-0.5 shrink-0">&bull;</span>
-          <span>{content}</span>
+          <span>{formatInline(itemText)}</span>
         </div>
       );
     } else {
       elements.push(
         <p key={idx} className="text-xs leading-relaxed text-foreground my-1">
-          {content}
+          {formatInline(trimmed)}
         </p>
       );
     }
@@ -71,12 +88,23 @@ export default function CareerChatView({ resumeId }) {
   const messagesEndRef = useRef(null);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (messages.length > 1 || loading) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
   }, [messages, loading]);
 
   const handleSend = async (e) => {
     e.preventDefault();
     if (!query.trim() || !resumeId || loading) return;
+
+    const historyPayload = messages
+      .slice(1)
+      .filter((m) => !m.isError && m.text && m.text.trim())
+      .slice(-6)
+      .map((m) => ({
+        role: m.sender === 'user' ? 'user' : 'assistant',
+        content: m.text.slice(0, 2000),
+      }));
 
     const userMessage = { sender: 'user', text: query.trim() };
     setMessages((prev) => [...prev, userMessage]);
@@ -85,15 +113,12 @@ export default function CareerChatView({ resumeId }) {
     setLoading(true);
 
     try {
-      const res = await resumeApi.chat(resumeId, currentQuery);
-      const answerText = res?.answer?.trim() || 'I cannot find the answer in the uploaded candidate profile.';
-      const botMessage = { sender: 'bot', text: answerText };
-      setMessages((prev) => [...prev, botMessage]);
+      const response = await resumeApi.chat(resumeId, currentQuery, historyPayload);
+      const finalAnswer =
+        response?.answer?.trim() || 'I cannot find the answer in the uploaded candidate profile.';
+      setMessages((prev) => [...prev, { sender: 'bot', text: finalAnswer }]);
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        { sender: 'bot', text: `Sorry, I encountered an error: ${err.message}` }
-      ]);
+      setMessages((prev) => [...prev, { sender: 'bot', isError: true, text: `Sorry, I encountered an error: ${err.message}` }]);
     } finally {
       setLoading(false);
     }
@@ -170,23 +195,31 @@ export default function CareerChatView({ resumeId }) {
       </div>
 
       {/* Input Row */}
-      <form onSubmit={handleSend} className="relative flex items-center gap-2">
-        <input
-          type="text"
-          placeholder="Ask: 'What are my top strengths?' or 'Draft an intro for a tech lead role'..."
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          disabled={loading}
-          className="linear-input text-xs pr-11 py-2.5"
-        />
-        <button
-          type="submit"
-          disabled={loading || !query.trim()}
-          className="absolute right-1.5 p-1.5 rounded-lg bg-accent hover:bg-accent-bright text-white disabled:opacity-40 disabled:hover:bg-accent transition-colors shadow-sm"
-          title="Send query"
-        >
-          <Send size={14} />
-        </button>
+      <form onSubmit={handleSend} className="space-y-1">
+        <div className="relative flex items-center gap-2">
+          <input
+            type="text"
+            maxLength={2000}
+            placeholder="Ask: 'What are my top strengths?' or 'Draft an intro for a tech lead role'..."
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            disabled={loading}
+            className="linear-input text-xs pr-11 py-2.5"
+          />
+          <button
+            type="submit"
+            disabled={loading || !query.trim()}
+            className="absolute right-1.5 p-1.5 rounded-lg bg-accent hover:bg-accent-bright text-white disabled:opacity-40 disabled:hover:bg-accent transition-colors shadow-sm"
+            title="Send query"
+          >
+            <Send size={14} />
+          </button>
+        </div>
+        {query.length > 1500 && (
+          <p className="text-[10px] font-mono text-foreground-subtle text-right">
+            {query.length}/2000
+          </p>
+        )}
       </form>
     </SpotlightCard>
   );

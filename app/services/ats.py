@@ -13,6 +13,7 @@ from app.core.ai.prompts import (
 from app.core.ai.utils import extract_json
 from app.core.cache import LRUCache
 from app.schemas.resume import ATSFeedbackResponse
+from app.services.ats_diagnostics import compute_deterministic_ats_signals
 
 logger = logging.getLogger(__name__)
 
@@ -30,13 +31,22 @@ class ATSService:
     def __init__(self):
         self.llm = get_llm_provider()
 
-    async def generate_ats_feedback(self, parsed_data: Dict[str, Any], raw_text: str = "") -> Dict[str, Any]:
+    async def generate_ats_feedback(
+        self,
+        parsed_data: Dict[str, Any],
+        raw_text: str = "",
+        layout_diagnostics: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
         """
         Evaluates a resume's structure, skills, and formatting, returning an ATSFeedbackResponse.
-        Uses a bounded in-memory hashing cache to prevent duplicate LLM API invocations.
+        Combines deterministic parsability diagnostics with LLM guidance and a bounded hash cache.
         """
         cache_key = hashlib.md5(
-            (json.dumps(parsed_data, sort_keys=True) + raw_text).encode("utf-8")
+            (
+                json.dumps(parsed_data, sort_keys=True)
+                + raw_text
+                + json.dumps(layout_diagnostics or {}, sort_keys=True)
+            ).encode("utf-8")
         ).hexdigest()
 
         cached = _ats_cache.get(cache_key)
@@ -44,9 +54,22 @@ class ATSService:
             logger.info("Returning cached ATS feedback for resume content key %s", cache_key)
             return cached
 
+        det = compute_deterministic_ats_signals(
+            parsed_data=parsed_data,
+            raw_text=raw_text,
+            layout_diagnostics=layout_diagnostics,
+        )
+        layout_prompt_note = det["diagnostics_summary"]
+        if det["parsability_warnings"]:
+            layout_prompt_note += " Warnings: " + "; ".join(det["parsability_warnings"])
+
         system_prompt = ats_feedback_system_prompt() + f"\n\n{UNTRUSTED_DATA_WARNING}"
         resume_summary = build_candidate_summary(parsed_data)
-        prompt = ats_feedback_user_prompt(resume_summary=resume_summary, raw_text=raw_text)
+        prompt = ats_feedback_user_prompt(
+            resume_summary=resume_summary,
+            raw_text=raw_text,
+            layout_summary=layout_prompt_note,
+        )
 
         try:
             response_json_str = await self.llm.generate(
@@ -55,6 +78,9 @@ class ATSService:
                 response_schema=ATS_FEEDBACK_SCHEMA
             )
             result_dict = extract_json(response_json_str)
+            # Always use server-computed deterministic signals so the LLM cannot override them.
+            result_dict["deterministic_score"] = det["deterministic_score"]
+            result_dict["parsability_warnings"] = det["parsability_warnings"]
             # Validate the structure before caching/returning so a malformed
             # LLM response (missing score, suggestions, ...) never reaches the
             # frontend or poisons the cache.

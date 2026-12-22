@@ -4,7 +4,7 @@ import { User, Lock, ArrowRight, Sparkles, Loader2, AlertCircle } from 'lucide-r
 import AmbientBackground from './common/AmbientBackground';
 import SpotlightCard from './common/SpotlightCard';
 
-export default function AuthView({ onLoginSuccess }) {
+export default function AuthView({ onLoginSuccess, sessionExpired = false }) {
   const [isLogin, setIsLogin] = useState(true);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -76,22 +76,23 @@ export default function AuthView({ onLoginSuccess }) {
           </div>
 
           {/* Error Message */}
-          {error && (
+          {(error || sessionExpired) && (
             <div className="flex items-center gap-2.5 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-red-400 text-xs mb-6">
               <AlertCircle size={16} className="shrink-0" />
-              <span>{error}</span>
+              <span>{error || 'Your session expired. Please sign in again.'}</span>
             </div>
           )}
 
           {/* Form */}
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-foreground-muted mb-1.5">
+              <label htmlFor="auth-email" className="block text-xs font-medium text-foreground-muted mb-1.5">
                 Email Address
               </label>
               <div className="relative flex items-center">
                 <User className="absolute left-3 text-foreground-muted" size={16} />
                 <input
+                  id="auth-email"
                   type="email"
                   required
                   placeholder="name@company.com"
@@ -104,14 +105,20 @@ export default function AuthView({ onLoginSuccess }) {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-foreground-muted mb-1.5">
-                Password
+              <label htmlFor="auth-password" className="block text-xs font-medium text-foreground-muted mb-1.5 flex items-center justify-between">
+                <span>Password</span>
+                {!isLogin && (
+                  <span className="text-[10px] font-mono text-foreground-subtle">6–72 characters</span>
+                )}
               </label>
               <div className="relative flex items-center">
                 <Lock className="absolute left-3 text-foreground-muted" size={16} />
                 <input
+                  id="auth-password"
                   type="password"
                   required
+                  minLength={6}
+                  maxLength={72}
                   placeholder="••••••••••••"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}

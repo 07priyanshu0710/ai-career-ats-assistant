@@ -44,9 +44,9 @@ class Settings(BaseSettings):
     OPENROUTER_FALLBACK_MODELS: List[str] = Field(
         default_factory=lambda: [
             "z-ai/glm-5.3:free",
-            "google/gemma-4-31b-it:free",
+            "openrouter/free",
         ],
-        description="Ordered OpenRouter fallback model slugs passed in a single API call (max 3 total)",
+        description="Ordered OpenRouter fallback model slugs passed in a single API call (max 3 total including primary)",
     )
     OPENROUTER_MAX_TOKENS: int = Field(
         default=8192,
@@ -107,7 +107,7 @@ class Settings(BaseSettings):
         description="GPT-OSS reasoning effort; low conserves free-tier tokens",
     )
     GROQ_MAX_COMPLETION_TOKENS: int = Field(
-        default=2048,
+        default=4096,
         ge=1,
         le=65_536,
         description="Maximum Groq completion tokens per request",
@@ -167,7 +167,7 @@ class Settings(BaseSettings):
         description="Extract profile and generate ATS feedback in one LLM call during upload",
     )
     RAG_SKIP_EMBEDDINGS_BELOW_CHARS: int = Field(
-        default=0,
+        default=6000,
         ge=0,
         le=50_000,
         description="If > 0, resumes shorter than this character count skip embedding retrieval in chat to save API calls",
@@ -226,6 +226,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_service_connections(self):
+        if "QDRANT_VECTOR_SIZE" not in self.model_fields_set and self.EMBEDDING_PROVIDER == "fastembed":
+            self.QDRANT_VECTOR_SIZE = 384
         if not self.DATABASE_URL and not self.POSTGRES_PASSWORD:
             raise ValueError("Set DATABASE_URL or POSTGRES_PASSWORD")
         if self.QDRANT_URL and not self.QDRANT_API_KEY:

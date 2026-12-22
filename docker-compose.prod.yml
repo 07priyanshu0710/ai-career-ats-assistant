@@ -9,6 +9,8 @@ services:
     image: postgres:16-alpine
     container_name: hiring_assistant_db
     restart: unless-stopped
+    mem_limit: 1g
+    cpus: 1.0
     logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
@@ -23,10 +25,14 @@ services:
       - postgres_data:/var/lib/postgresql/data
 
   qdrant:
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant:v1.16.3
     container_name: hiring_assistant_qdrant
     restart: unless-stopped
+    mem_limit: 2g
+    cpus: 1.0
     logging: *default-logging
+    environment:
+      QDRANT__STORAGE__ON_DISK_PAYLOAD: "true"
     healthcheck:
       test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
       interval: 10s
@@ -43,6 +49,8 @@ services:
         INSTALL_FASTEMBED: "true"
     container_name: hiring_assistant_backend
     restart: unless-stopped
+    mem_limit: 2g
+    cpus: 1.5
     logging: *default-logging
     env_file: .env
     environment:
@@ -52,7 +60,15 @@ services:
       QDRANT_PORT: 6333
       QDRANT_PATH: ""
       FASTEMBED_CACHE_DIR: /var/cache/fastembed
+      OMP_NUM_THREADS: "2"
+      ORT_INTRA_OP_NUM_THREADS: "2"
       UVICORN_PROXY_ALLOW_IPS: "172.16.0.0/12,10.0.0.0/8,127.0.0.1"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     volumes:
       - fastembed_cache:/var/cache/fastembed
     depends_on:
@@ -69,6 +85,8 @@ services:
         VITE_API_BASE: /api/v1
     container_name: hiring_assistant_proxy
     restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
     logging: *default-logging
     environment:
       SITE_ADDRESS: ${SITE_ADDRESS:-:80}
@@ -79,7 +97,8 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   postgres_data:

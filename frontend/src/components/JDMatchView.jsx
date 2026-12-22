@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { resumeApi } from '../api/client';
-import { Target, Sparkles, Loader2, AlertCircle, Compass, Plus, Trash2 } from 'lucide-react';
+import { Target, Sparkles, Loader2, AlertCircle, Compass, Plus, Trash2, History, CheckCircle2 } from 'lucide-react';
 import SpotlightCard from './common/SpotlightCard';
 
 function getScoreColor(score) {
@@ -9,13 +9,31 @@ function getScoreColor(score) {
   return { bar: 'bg-red-500', text: 'text-red-400', border: 'border-red-500/30' };
 }
 
-export default function JDMatchView({ resumeId }) {
+export default function JDMatchView({ resumeId, targetJD, onTargetJDChange }) {
   const [batchMode, setBatchMode] = useState(false);
-  const [jobDescription, setJobDescription] = useState('');
+  const [localJD, setLocalJD] = useState('');
+  const jobDescription = targetJD !== undefined ? targetJD : localJD;
+  const setJobDescription = onTargetJDChange || setLocalJD;
   const [batchJDs, setBatchJDs] = useState(['', '']);
   const [results, setResults] = useState([]);
+  const [history, setHistory] = useState([]);
+  const [showHistory, setShowHistory] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  const loadHistory = useCallback(async () => {
+    if (!resumeId) return;
+    try {
+      const items = await resumeApi.matchHistory(resumeId);
+      setHistory(Array.isArray(items) ? items : []);
+    } catch {
+      // Keep match form usable even if history fetch fails
+    }
+  }, [resumeId]);
+
+  useEffect(() => {
+    loadHistory();
+  }, [loadHistory]);
 
   const nonEmptyBatch = batchJDs.map((j) => j.trim()).filter(Boolean);
 
@@ -50,9 +68,13 @@ export default function JDMatchView({ resumeId }) {
             index: 0,
             job_description_preview: 'Target Job Description',
             match_score: matchRes.match_score,
+            deterministic_score: matchRes.deterministic_score,
             evaluation_reasoning: matchRes.evaluation_reasoning,
+            matched_skills: matchRes.matched_skills || [],
+            missing_keywords: matchRes.missing_keywords || [],
           },
         ]);
+        loadHistory();
       } else {
         if (nonEmptyBatch.length === 0) return;
         if (nonEmptyBatch.length === 1) {
@@ -62,9 +84,13 @@ export default function JDMatchView({ resumeId }) {
               index: 0,
               job_description_preview: nonEmptyBatch[0].slice(0, 90),
               match_score: matchRes.match_score,
+              deterministic_score: matchRes.deterministic_score,
               evaluation_reasoning: matchRes.evaluation_reasoning,
+              matched_skills: matchRes.matched_skills || [],
+              missing_keywords: matchRes.missing_keywords || [],
             },
           ]);
+          loadHistory();
         } else {
           const batchRes = await resumeApi.matchJDs(resumeId, nonEmptyBatch);
           const sorted = [...(batchRes?.results || [])].sort(
@@ -127,11 +153,18 @@ export default function JDMatchView({ resumeId }) {
       <form onSubmit={handleMatch} className="space-y-3.5 mb-5">
         {!batchMode ? (
           <div>
-            <label className="block text-xs font-medium text-foreground-muted mb-1.5">
-              Target Job Description Requirements
-            </label>
+            <div className="flex items-center justify-between mb-1.5">
+              <label htmlFor="jd-single-input" className="block text-xs font-medium text-foreground-muted">
+                Target Job Description Requirements
+              </label>
+              <span className="text-[10px] font-mono text-foreground-subtle">
+                {jobDescription.length}/10000
+              </span>
+            </div>
             <textarea
+              id="jd-single-input"
               rows={4}
+              maxLength={10000}
               required
               placeholder="Paste role requirements e.g. Senior Frontend Engineer with Next.js, TypeScript, Tailwind, and GraphQL experience..."
               value={jobDescription}
@@ -161,6 +194,7 @@ export default function JDMatchView({ resumeId }) {
                 <div key={idx} className="flex items-start gap-2">
                   <textarea
                     rows={2}
+                    maxLength={10000}
                     placeholder={`Job Description #${idx + 1}...`}
                     value={jd}
                     onChange={(e) => handleBatchChange(idx, e.target.value)}
@@ -229,9 +263,16 @@ export default function JDMatchView({ resumeId }) {
                           : 'Role Compatibility'}
                       </span>
                     </div>
-                    <span className={`text-lg font-bold font-mono shrink-0 ${scoreTheme.text}`}>
-                      {Math.round(item.match_score)}%
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {typeof item.deterministic_score === 'number' && (
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/[0.04] border border-white/10 text-foreground-subtle">
+                          Keywords {Math.round(item.deterministic_score)}%
+                        </span>
+                      )}
+                      <span className={`text-lg font-bold font-mono ${scoreTheme.text}`}>
+                        {Math.round(item.match_score)}%
+                      </span>
+                    </div>
                   </div>
 
                   {/* Progress bar */}
@@ -242,6 +283,42 @@ export default function JDMatchView({ resumeId }) {
                     />
                   </div>
                 </div>
+
+                {/* Keyword Gap Breakdown */}
+                {((item.matched_skills && item.matched_skills.length > 0) ||
+                  (item.missing_keywords && item.missing_keywords.length > 0)) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {item.matched_skills?.length > 0 && (
+                      <div className="p-3 rounded-xl bg-emerald-500/[0.04] border border-emerald-500/20">
+                        <p className="text-[10px] font-mono uppercase tracking-wider text-emerald-400 mb-1.5 flex items-center gap-1">
+                          <CheckCircle2 size={11} />
+                          <span>Matched Skills ({item.matched_skills.length})</span>
+                        </p>
+                        <div className="flex flex-wrap gap-1">
+                          {item.matched_skills.map((skill, sIdx) => (
+                            <span key={sIdx} className="px-2 py-0.5 rounded text-[11px] font-mono bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                              {skill}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {item.missing_keywords?.length > 0 && (
+                      <div className="p-3 rounded-xl bg-amber-500/[0.04] border border-amber-500/20">
+                        <p className="text-[10px] font-mono uppercase tracking-wider text-amber-400 mb-1.5">
+                          Missing Keywords ({item.missing_keywords.length})
+                        </p>
+                        <div className="flex flex-wrap gap-1">
+                          {item.missing_keywords.map((kw, kIdx) => (
+                            <span key={kIdx} className="px-2 py-0.5 rounded text-[11px] font-mono bg-amber-500/10 text-amber-300 border border-amber-500/20">
+                              {kw}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Evaluation Reasoning */}
                 <div className="p-4 rounded-xl bg-[#09090d] border border-white/[0.04]">
@@ -255,6 +332,75 @@ export default function JDMatchView({ resumeId }) {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Saved Match History */}
+      {history.length > 0 && (
+        <div className="mt-4 pt-3 border-t border-white/[0.06]">
+          <button
+            type="button"
+            onClick={() => setShowHistory((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 text-xs font-mono text-foreground-muted hover:text-white transition-colors"
+          >
+            <History size={13} className="text-accent" />
+            <span>{showHistory ? 'Hide' : 'Show'} Saved JD Evaluations ({history.length})</span>
+          </button>
+
+          {showHistory && (
+            <div className="mt-3 space-y-2 max-h-[220px] overflow-y-auto pr-1">
+              {history.map((item) => (
+                <div
+                  key={item.id}
+                  className="p-3 rounded-xl bg-[#09090d] border border-white/[0.06] flex items-start justify-between gap-3"
+                >
+                  <div
+                    className="min-w-0 flex-1 cursor-pointer"
+                    onClick={() =>
+                      setResults([
+                        {
+                          index: 0,
+                          job_description_preview: item.job_description_preview,
+                          match_score: item.match_score,
+                          deterministic_score: item.deterministic_score,
+                          evaluation_reasoning: item.evaluation_reasoning,
+                          matched_skills: item.matched_skills || [],
+                          missing_keywords: item.missing_keywords || [],
+                        },
+                      ])
+                    }
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs text-white font-medium truncate">
+                        {item.job_description_preview}
+                      </p>
+                      <span className="text-xs font-mono text-accent-bright shrink-0">
+                        {Math.round(item.match_score)}%
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-foreground-muted line-clamp-2 mt-0.5">
+                      {item.evaluation_reasoning}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await resumeApi.deleteMatchHistory(resumeId, item.id);
+                        setHistory((prev) => prev.filter((h) => h.id !== item.id));
+                      } catch (err) {
+                        setError(err.message || 'Failed to delete saved match.');
+                      }
+                    }}
+                    className="p-1.5 rounded-lg text-foreground-subtle hover:text-red-400 hover:bg-red-500/10 shrink-0"
+                    title="Delete saved match"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </SpotlightCard>

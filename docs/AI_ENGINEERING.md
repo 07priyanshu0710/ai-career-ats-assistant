@@ -9,12 +9,20 @@ presenting every component as mandatory for a small application.
 
 `LLMProvider` defines one asynchronous generation contract. The factory selects:
 
-- Gemini for generation and native schema-constrained output;
-- Groq for generation through its chat-completions interface;
-- a deterministic mock provider for tests and offline development.
+- **OpenRouter** (`OpenRouterProvider`): OpenAI-compatible Chat Completions with
+  single-request `models` fallback routing (up to 3 models), `reasoning` token
+  capping, optional `OPENROUTER_CHAT_MODEL` for unstructured chat, and per-process
+  concurrency gating (`OPENROUTER_MAX_CONCURRENCY`);
+- **Groq** (`GroqProvider`): OpenAI-compatible endpoint with GPT-OSS native JSON
+  Schema / reasoning effort controls and per-process concurrency gating
+  (`GROQ_MAX_CONCURRENCY`);
+- **Gemini** (`GeminiProvider`): Google Gemini REST API with native
+  `responseSchema` support;
+- **Mock** (`MockProvider`): deterministic offline JSON/text responses when
+  `MOCK_AI=true`.
 
-Text-generation selection does not select the embedding provider. Real upload
-and chat flows currently use Gemini embeddings even when Groq generates text.
+Text-generation selection (`LLM_PROVIDER`) and embedding selection
+(`EMBEDDING_PROVIDER`) are independent.
 
 Prompts and provider-facing schemas live in `app/core/ai/prompts.py`. Dynamic
 resume, job-description, query, and bullet content is treated as untrusted data.
@@ -23,35 +31,37 @@ is the application trust boundary.
 
 ## Embeddings and Qdrant
 
-Resume text is split into bounded, overlapping chunks. The embedding service uses
-`gemini-embedding-001` with 768 output dimensions:
+Resume text is split into bounded, overlapping paragraphs/chunks (`EMBEDDING_CHUNK_SIZE`,
+`EMBEDDING_CHUNK_OVERLAP`). `EmbeddingsService` supports three providers:
 
-- `RETRIEVAL_DOCUMENT` for stored resume chunks;
-- `RETRIEVAL_QUERY` for chat questions.
+- `fastembed`: local CPU/ARM64 ONNX execution (`BAAI/bge-small-en-v1.5`, 384
+  dimensions, 0 external API calls, pre-warmed at startup);
+- `openrouter`: batched `/api/v1/embeddings` calls (up to 50 chunks per request);
+- `gemini`: `gemini-embedding-001` (768 dimensions) using `RETRIEVAL_DOCUMENT`
+  for stored chunks and `RETRIEVAL_QUERY` for chat queries.
 
-Qdrant uses cosine similarity and stores `resume_id` in each point payload. The
-filter is essential: retrieval must be both semantically relevant and scoped to
-the authenticated candidate's selected resume.
-
-Collection initialization also creates an integer payload index for `resume_id`.
-This is required by Qdrant Cloud strict mode for filtered retrieval and deletion.
-
-Qdrant is retained as a learning component because it demonstrates ingestion,
-embedding task types, similarity search, metadata filtering, and vector lifecycle
-management. Sending an entire short resume directly to a model would be simpler,
-but would not exercise those engineering concerns.
+Qdrant uses cosine similarity and stores `resume_id` in each point payload.
+Collection initialization verifies that any existing collection matches
+`QDRANT_VECTOR_SIZE` and creates an integer payload index for `resume_id` (required
+by Qdrant Cloud strict mode for filtered retrieval and deletion). Deleting a
+resume when the collection does not exist yet is treated as a clean no-op.
 
 ## RAG flow
 
 ```text
 question
-  -> query embedding
-  -> Qdrant similarity search filtered by resume_id
-  -> top resume excerpts
+  -> cache lookup (_rag_cache, 0 quota consumed on hit)
+  -> [if short-resume fast path disabled/exceeded]:
+       query embedding (RETRIEVAL_QUERY)
+       -> Qdrant similarity search filtered by resume_id
+       -> top resume excerpts
   -> grounded prompt
   -> provider answer
 ```
 
+If `RAG_SKIP_EMBEDDINGS_BELOW_CHARS > 0` and the resume text is at or below that
+threshold, retrieval is skipped and the full text is supplied as context.
+Embedding or Qdrant failures raise `RAGRetrievalError` (mapped to HTTP `503`).
 RAG reduces unsupported answers but does not make hallucination impossible.
 Useful future measurements include retrieval recall@k, answer faithfulness,
 abstention accuracy, latency, and token cost.
@@ -69,27 +79,31 @@ flowchart TD
     D -- provider failure or second invalid result --> F
 ```
 
-A direct function could implement this small workflow. LangGraph is retained to
-demonstrate typed state, explicit nodes, conditional routing, and bounded retry.
-The previous profile-repair loop was removed because upload validation already
-normalizes profiles, making that branch artificial.
+`build_candidate_summary` preserves employment dates (`start_date`, `end_date`),
+degree `major`, and `graduation_year`, and is shared between LangGraph JD
+evaluation and `ATSService`. A direct function could implement this small
+workflow; LangGraph is retained to demonstrate typed state, explicit nodes,
+conditional routing, and bounded retry.
 
 ## Output policies
 
 | Feature | Validation | Failure behavior |
 |---|---|---|
-| Resume extraction | Object checks and `ResumeSchema` | Invalid shape uses a minimal profile; transport failure aborts upload |
-| ATS feedback | `ATSFeedbackResponse`, score 0–100 | `503` |
-| JD match | Finite score, nonblank reasoning, score clamp | One malformed retry, then `503` |
-| Bullet rewrite | Exactly three `BulletVariation` values | Request fails; original bullet is always echoed by the API |
-| RAG answer | Retrieved context plus grounding prompt | Explicit no-hit or temporary-error message |
+| Resume extraction | `extract_json` + object checks + `ResumeSchema` | Invalid/non-JSON shape falls back to minimal profile; transport failure aborts upload (`500`) |
+| Combined upload ATS | `ATSFeedbackResponse`, score 0–100 | Invalid ATS slice is ignored and generated lazily on `/ats-feedback` |
+| Lazy ATS feedback | `ATSFeedbackResponse`, score 0–100 | `503` (`ATSGenerationError`) |
+| Single JD match | Finite score (`allow_inf_nan=False`), nonblank reasoning, clamp 0–100 | One malformed retry, then `503` |
+| Batch JD match (≤5) | Exact count, positional/0-based index check, finite score, nonblank reasoning | `503` |
+| Bullet rewrite (single & ≤10 batch) | Exactly three `BulletVariation` values per item | `503`; original bullet is always echoed by the API |
+| RAG answer | Retrieved context (or short-resume context) + grounding prompt | `503` on retrieval failure; explicit fallback on no-hit or LLM error |
 
 ## Evaluation status
 
-The automated suite verifies orchestration, schemas, ownership, parsing,
-retrieval filters, compensation, and failure behavior. It does not establish
-real-model answer quality. Before claiming production readiness, add a versioned,
-privacy-reviewed dataset covering:
+The automated suite (124 tests) verifies orchestration, schemas, ownership,
+lockout/quota enforcement, batch alignment, parsing, retrieval filters,
+compensation, and failure behavior. It does not establish real-model answer
+quality. Before claiming production readiness, add a versioned, privacy-reviewed
+dataset covering:
 
 - extraction field accuracy and fabrication rate;
 - retrieval recall and cross-owner isolation;

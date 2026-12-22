@@ -1,7 +1,7 @@
 from typing import Any, Dict
 import httpx
 from app.core.ai.base import LLMProvider
-from app.core.ai.utils import clean_json_response
+from app.core.ai.utils import clean_json_response, validate_response_schema
 from app.core.config import settings
 
 class GeminiProvider(LLMProvider):
@@ -38,12 +38,7 @@ class GeminiProvider(LLMProvider):
         }
 
         if response_schema is not None:
-            if not isinstance(response_schema, dict):
-                raise ValueError(
-                    "response_schema must be a plain dict matching Gemini's "
-                    "responseSchema subset (no Pydantic classes, $defs, anyOf, "
-                    "or type arrays). See app/core/ai/prompts.py."
-                )
+            validate_response_schema(response_schema)
             generation_config["responseMimeType"] = "application/json"
             generation_config["responseSchema"] = response_schema
 

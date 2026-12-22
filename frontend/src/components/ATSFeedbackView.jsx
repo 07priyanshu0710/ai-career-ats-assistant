@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { resumeApi } from '../api/client';
-import { Award, CheckCircle2, AlertTriangle, Lightbulb, Loader2, Sparkles, ShieldCheck, Layers, FileCode } from 'lucide-react';
+import { Award, CheckCircle2, AlertTriangle, Lightbulb, Loader2, Sparkles, ShieldCheck, Layers, FileCode, RefreshCw } from 'lucide-react';
 import SpotlightCard from './common/SpotlightCard';
 
 function getScoreTheme(score) {
@@ -36,13 +36,13 @@ export default function ATSFeedbackView({ resumeId, initialFeedback = null }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  const fetchATSFeedback = async () => {
+  const fetchATSFeedback = async (force = false) => {
     if (!resumeId) return;
     setLoading(true);
     setError('');
 
     try {
-      const res = await resumeApi.getATSFeedback(resumeId);
+      const res = await resumeApi.getATSFeedback(resumeId, force);
       setFeedback(res);
     } catch (err) {
       setError(err.message || 'Failed to analyze ATS readiness');
@@ -70,9 +70,23 @@ export default function ATSFeedbackView({ resumeId, initialFeedback = null }) {
             Review extracted structure, skills, completeness, and keyword coverage.
           </p>
         </div>
-        <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono tracking-wider uppercase bg-white/[0.05] border border-white/10 text-foreground-subtle">
-          LLM Analysis
-        </span>
+        <div className="flex items-center gap-2">
+          {feedback && (
+            <button
+              type="button"
+              onClick={() => fetchATSFeedback(true)}
+              disabled={loading}
+              className="btn-ghost text-[11px] py-1 px-2"
+              title="Re-run ATS evaluation"
+            >
+              <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
+              <span>Re-analyze</span>
+            </button>
+          )}
+          <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono tracking-wider uppercase bg-white/[0.05] border border-white/10 text-foreground-subtle">
+            LLM Analysis
+          </span>
+        </div>
       </div>
 
       {/* Action CTA when not yet fetched */}
@@ -85,7 +99,7 @@ export default function ATSFeedbackView({ resumeId, initialFeedback = null }) {
           <p className="text-xs text-foreground-muted max-w-sm mb-5">
             Analyze resume structure, skills presentation, completeness, and keyword coverage.
           </p>
-          <button className="btn-primary text-xs" onClick={fetchATSFeedback}>
+          <button className="btn-primary text-xs" onClick={() => fetchATSFeedback(false)}>
             <Sparkles size={14} />
             <span>Generate ATS Analysis</span>
           </button>
@@ -124,15 +138,39 @@ export default function ATSFeedbackView({ resumeId, initialFeedback = null }) {
               <span className="absolute bottom-2 text-[10px] text-foreground-subtle font-mono">/100</span>
             </div>
             <div className="text-center sm:text-left">
-              <div className="flex items-center justify-center sm:justify-start gap-2 mb-1">
+              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 mb-1">
                 <ShieldCheck size={16} className={theme.textClass} />
                 <h3 className="text-sm font-semibold text-white">{theme.label}</h3>
+                {typeof feedback.deterministic_score === 'number' && (
+                  <span className="px-2 py-0.5 rounded-md text-[10px] font-mono bg-[#0a0a0e] border border-white/10 text-foreground-subtle">
+                    Parsability: {Math.round(feedback.deterministic_score)}/100
+                  </span>
+                )}
               </div>
               <p className="text-xs text-foreground-muted">
                 AI-generated guidance based on the extracted resume text and structured profile.
               </p>
             </div>
           </div>
+
+          {Array.isArray(feedback.parsability_warnings) && feedback.parsability_warnings.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-amber-500/[0.06] border border-amber-500/20">
+              <div className="flex items-center gap-2 mb-2 text-amber-400">
+                <AlertTriangle size={15} />
+                <h4 className="text-xs font-semibold text-white uppercase tracking-wider font-mono">
+                  Deterministic Parsability Checks
+                </h4>
+              </div>
+              <ul className="space-y-1">
+                {feedback.parsability_warnings.map((warn, idx) => (
+                  <li key={idx} className="text-xs text-amber-200/85 flex items-start gap-2">
+                    <span className="text-amber-400 mt-0.5 shrink-0">&bull;</span>
+                    <span>{warn}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {/* 3 Categories Grid */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">

@@ -13,9 +13,27 @@ concurrency:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-test-postgres-password
+          POSTGRES_DB: hiring_assistant
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd="pg_isready -U postgres -d hiring_assistant"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
     env:
       SECRET_KEY: ci-test-secret-key-at-least-32-chars-long
+      POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ci-test-postgres-password
+      POSTGRES_DB: hiring_assistant
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: 5432
       MOCK_AI: "true"
 
     steps:
@@ -33,6 +51,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
+          pip install -r requirements-oci.txt
 
       - name: Verify Python dependencies
         run: pip check
@@ -40,11 +59,15 @@ jobs:
       - name: Run backend test suite
         run: pytest -q
 
-      - name: Verify single Alembic migration head
+      - name: Verify Alembic single head and Postgres migration
         run: |
           heads="$(alembic heads)"
           echo "$heads"
           test "$(echo "$heads" | wc -l)" -eq 1
+          alembic upgrade head
+
+      - name: Smoke-test FastEmbed import and settings validation
+        run: python -c "import fastembed; from app.core.config import settings; assert settings.APP_NAME"
 
       - name: Validate shell scripts and Docker Compose configs
         run: |

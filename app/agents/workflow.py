@@ -1,5 +1,5 @@
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from langgraph.graph import StateGraph, END
 from pydantic import BaseModel, Field, ValidationError
@@ -12,6 +12,7 @@ from app.core.ai.prompts import (
     UNTRUSTED_DATA_WARNING,
 )
 from app.core.ai.utils import extract_json
+from app.services.ats_diagnostics import compute_jd_overlap, merge_keywords
 
 logger = logging.getLogger(__name__)
 
@@ -21,12 +22,25 @@ _MAX_EVALUATION_ATTEMPTS = 2
 class _EvaluationResult(BaseModel):
     score: float = Field(allow_inf_nan=False)
     reasoning: str = Field(min_length=1)
+    matched_skills: List[str] = Field(default_factory=list)
+    missing_keywords: List[str] = Field(default_factory=list)
 
 
 async def prepare_evidence_node(state: AgentState) -> Dict[str, Any]:
-    """Build the bounded candidate evidence consumed by the evaluator."""
+    """Build the bounded candidate evidence and deterministic keyword overlap for the evaluator."""
     job_description = state.get("job_description", "").strip()
-    candidate_summary = _build_candidate_summary(state.get("parsed_json", {}))
+    parsed_json = state.get("parsed_json", {})
+    candidate_summary = build_candidate_summary(parsed_json)
+    overlap = compute_jd_overlap(
+        parsed_data=parsed_json,
+        job_description=job_description,
+        raw_text=state.get("raw_text", ""),
+    )
+    hint_parts = []
+    if overlap["matched_skills"]:
+        hint_parts.append("Matched skills: " + ", ".join(overlap["matched_skills"]))
+    if overlap["missing_keywords"]:
+        hint_parts.append("Missing keywords: " + ", ".join(overlap["missing_keywords"]))
     errors = []
     if not job_description:
         errors.append("Job description is missing")
@@ -35,6 +49,10 @@ async def prepare_evidence_node(state: AgentState) -> Dict[str, Any]:
 
     return {
         "candidate_summary": candidate_summary,
+        "overlap_hint": "\n".join(hint_parts),
+        "deterministic_score": overlap["deterministic_score"],
+        "matched_skills": overlap["matched_skills"],
+        "missing_keywords": overlap["missing_keywords"],
         "validation_errors": errors,
         "evaluation_failed": bool(errors),
     }
@@ -51,6 +69,7 @@ async def suitability_evaluator_node(state: AgentState) -> Dict[str, Any]:
         prompt = evaluator_user_prompt(
             job_description=state["job_description"],
             candidate_summary=state["candidate_summary"],
+            overlap_hint=state.get("overlap_hint"),
         )
         raw = await llm.generate(
             prompt=prompt,
@@ -94,9 +113,14 @@ async def validate_evaluation_node(state: AgentState) -> Dict[str, Any]:
             "evaluation_failed": True,
         }
 
+    matched = merge_keywords(result.matched_skills, state.get("matched_skills") or [])
+    missing = merge_keywords(result.missing_keywords, state.get("missing_keywords") or [])
+
     return {
         "match_score": max(0.0, min(100.0, result.score)),
         "evaluation_reasoning": reasoning,
+        "matched_skills": matched,
+        "missing_keywords": missing,
         "validation_errors": [],
         "retryable_error": False,
         "evaluation_failed": False,
@@ -108,6 +132,8 @@ def build_candidate_summary(parsed: Dict[str, Any]) -> str:
     parts = []
     if parsed.get("name"):
         parts.append(f"Name: {parsed['name']}")
+    if parsed.get("summary"):
+        parts.append(f"Summary: {parsed['summary']}")
 
     skills = parsed.get("skills", {})
     if isinstance(skills, dict):
@@ -129,6 +155,15 @@ def build_candidate_summary(parsed: Dict[str, Any]) -> str:
         desc = exp.get("description", "")
         parts.append(f"Experience: {title} at {company}{date_span} — {desc}")
 
+    for proj in parsed.get("projects") or []:
+        if not isinstance(proj, dict):
+            continue
+        pname = proj.get("name") or "Project"
+        techs = [str(t) for t in (proj.get("technologies") or []) if t]
+        tech_str = f" [{', '.join(techs)}]" if techs else ""
+        pdesc = proj.get("description") or ""
+        parts.append(f"Project: {pname}{tech_str} — {pdesc}")
+
     for edu in parsed.get("education") or []:
         if not isinstance(edu, dict):
             continue
@@ -140,10 +175,11 @@ def build_candidate_summary(parsed: Dict[str, Any]) -> str:
         year_str = f" ({year})" if year else ""
         parts.append(f"Education: {degree_str} from {institution}{year_str}")
 
+    certs = [str(c) for c in (parsed.get("certifications") or []) if c]
+    if certs:
+        parts.append(f"Certifications: {', '.join(certs)}")
+
     return "\n".join(parts) if parts else "No profile evidence available."
-
-
-_build_candidate_summary = build_candidate_summary
 
 
 def route_after_evidence(state: AgentState) -> str:

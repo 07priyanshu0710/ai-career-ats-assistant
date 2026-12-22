@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from app.db import session
-from app.models import Base, User, Resume  # noqa: F401 - registers tables on Base.metadata
+from app.models import ApplicationEntry, Base, JDEvaluation, Resume, User  # noqa: F401 - registers tables on Base.metadata
 
 # Override the database engine with an isolated in-memory SQLite database
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
@@ -48,15 +48,12 @@ def _isolate_test_settings(monkeypatch):
     monkeypatch.setattr(settings, "GROQ_API_KEY", settings.GROQ_API_KEY or "test-groq-key")
     monkeypatch.setattr(settings, "AI_DAILY_GLOBAL_LIMIT", 0)
     monkeypatch.setattr(settings, "AI_DAILY_USER_LIMIT", 0)
+    monkeypatch.setattr(settings, "GROQ_MAX_COMPLETION_TOKENS", 4096)
 
 
 @pytest.fixture(autouse=True)
 def _reset_rate_limiters():
-    """Reset in-memory rate-limit buckets and AI caches before every test.
-
-    All tests share the same TestClient peer address ("testclient"), so
-    per-IP counters and caches would otherwise leak across tests.
-    """
+    """Reset in-memory rate-limit buckets and AI caches between test functions."""
     from app.api.endpoints.resumes import clear_endpoint_caches
     from app.core.rate_limit import clear_all_rate_limiters
     from app.services.embeddings import clear_embedding_cache

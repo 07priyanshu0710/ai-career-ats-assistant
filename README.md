@@ -1,8 +1,8 @@
 # AI Career & ATS Assistant
 
-A portfolio-oriented AI engineering project powered by FastAPI, PostgreSQL, Qdrant, a bounded LangGraph workflow, and a Vite + React frontend.
+A portfolio-oriented candidate career intelligence platform powered by FastAPI, PostgreSQL, Qdrant, a bounded LangGraph workflow, and a Vite + React frontend.
 
-**Verified baseline (2026-09-03):** 94 backend tests passing, frontend production build passing, Python dependency check passing, and zero npm audit findings.
+**Verified baseline (2026-12-18):** 124 backend tests passing, Alembic at single head (`b2c3d4e5f6a7`), Python dependency check passing (`pip check`), Compose configs valid, and Vite frontend production build passing.
 
 ### Architecture intent
 
@@ -12,34 +12,27 @@ Qdrant, embeddings, provider portability, and LangGraph are intentional learning
 
 ## Key Features
 
-- **Document Parsing & Hyperlink Extraction**: Extracts clean text streams and embedded hyperlinked URLs from PDF (`PyMuPDF`) and Word (`python-docx`) resumes.
+- **Document Parsing & Hyperlink Extraction**: Extracts clean text streams and embedded hyperlinked URLs from PDF (`PyMuPDF`) and Word (`python-docx` with a 100 MB decompression zip-bomb guard) resumes.
+- **Multi-Provider AI & Embeddings**: Supports **OpenRouter** (with `:free` model fallback routing and reasoning token caps), **Groq** (GPT-OSS native JSON Schema mode), **Gemini**, and an offline `MockProvider` (`MOCK_AI=true`). Embeddings run independently via **FastEmbed** (local CPU/ARM64 ONNX, 0 API calls), **OpenRouter** (batched API), or **Gemini**.
 - **Centralized Prompt Engineering**: Managed prompt library (`app/core/ai/prompts.py`) enforcing prompt injection protection (`UNTRUSTED_DATA_WARNING`), strict schema bounds (`JSON_ONLY_RULE`), and zero-fabrication constraints (`NO_FABRICATION_RULE`).
-- **Compensated Persistence & Vector Indexing**: PostgreSQL flush, Qdrant upsert, then SQL commit, with SQL rollback and best-effort vector cleanup on failure. This minimizes inconsistent cross-store state without claiming a distributed transaction.
-- **ATS Optimization Scoring**: Calculates ATS readability, formatting feedback, skill keyword density, and actionable suggestions with MD5 hashing cache to prevent redundant LLM invocations.
-- **Grounded Career Advisor RAG Chat**: Context-grounded Q&A over candidate resumes using Qdrant vector search and cosine similarity.
-- **LangGraph JD Matcher**: Bounded workflow that prepares resume evidence, generates a structured job match, validates the result, and retries malformed model output once.
-- **Multi-Resume Management**: Candidate CRUD lifecycle (`GET /resumes`, `GET /resumes/{id}`, `DELETE /resumes/{id}`) allowing users to manage, inspect, or delete uploaded resumes.
-- **Security & Resource Controls**: Candidate ownership enforcement, JWT authentication, account-scoped failed-login limits, pre-parser upload bounding, extracted-text/chunk ceilings, and shared HTTP/Qdrant clients.
+- **Compensated Persistence & Vector Indexing**: PostgreSQL flush, Qdrant upsert, then SQL commit, with SQL rollback and best-effort vector cleanup on failure. Collection startup validates vector dimensions against `QDRANT_VECTOR_SIZE`.
+- **Combined Upload + Persistent ATS Scoring**: Extracts structured profile data and optionally generates ATS feedback in one upload LLM call (`COMBINED_UPLOAD_ATS=true`), persisting `ats_feedback` in PostgreSQL to eliminate repeat LLM calls.
+- **Single & Batch Career Workflows**: Supports single and batch job-description matching (`POST /resumes/{id}/match-jd` via LangGraph, `POST /resumes/{id}/match-jds` for up to 5 JDs in 1 call) and single/batch STAR bullet rewriting (`POST /resumes/{id}/optimize-bullet`, `POST /resumes/{id}/optimize-bullets` for up to 10 bullets in 1 call).
+- **Grounded Career Advisor RAG Chat**: Context-grounded Q&A over candidate resumes using Qdrant cosine similarity filtered by `resume_id`, with bounded LRU caching and an optional short-resume direct-context fast path (`RAG_SKIP_EMBEDDINGS_BELOW_CHARS`).
+- **Security & Quota Controls**: Candidate ownership enforcement, JWT authentication, account+IP failed-login lockout enforced before DB/`bcrypt` work, thread-offloaded password hashing, pre-parser upload size middleware, extracted-text/chunk ceilings, and optional UTC-day global/per-user AI budgets.
 
 ## Documentation
 
 - [Architecture and API](docs/ARCHITECTURE.md)
 - [AI engineering choices and evaluation](docs/AI_ENGINEERING.md)
 - [Setup, verification, and operational notes](docs/RUNBOOK.md)
-- [Private learning curriculum](curriculum/README.md)
 
-## Free Portfolio Deployment
+## Deployment Options
 
-The repository supports a split free-tier demo deployment:
+- **Always-Free Oracle Cloud VM (`$0/month`, recommended for always-on demo)**: Ubuntu 24.04 ARM64 (`VM.Standard.A1.Flex`) running `docker-compose.prod.yml` (PostgreSQL, Qdrant, FastAPI + local FastEmbed, and Caddy with automatic HTTPS).
+- **Split Free Cloud Demo**: Vercel (`frontend/`), Render (`render.yaml`), Neon PostgreSQL (`DATABASE_URL`), and Qdrant Cloud (`QDRANT_URL` + `QDRANT_API_KEY`).
 
-- Vercel: static Vite frontend (`frontend/` as the project root)
-- Render: FastAPI backend using `render.yaml`
-- Neon: pooled PostgreSQL connection through `DATABASE_URL`
-- Qdrant Cloud: HTTPS cluster through `QDRANT_URL` and `QDRANT_API_KEY`
-
-Follow the [cloud deployment walkthrough](docs/RUNBOOK.md#free-cloud-demo-deployment).
-This setup is appropriate for synthetic portfolio data, not production candidate
-information.
+Follow the [deployment walkthrough](docs/RUNBOOK.md) for setup details. Both setups are intended for synthetic portfolio data, not production candidate PII.
 
 ---
 
@@ -52,10 +45,11 @@ flowchart TD
     end
 
     subgraph API["FastAPI Backend Engine (Async REST APIs)"]
-        AUTH["Authentication Service (JWT & Rate Limiter)"]
+        AUTH["Authentication Service (JWT & Lockout)"]
         PARSER_EP["Resume Processing API (PDF / DOCX)"]
+        ATS_EP["ATS & Bullet Optimizer Endpoints"]
         RAG_EP["RAG Q&A Endpoint"]
-        MATCH_EP["Job Match Endpoint"]
+        MATCH_EP["Single & Batch JD Match Endpoints"]
     end
 
     subgraph Orchestrator["LangGraph Evaluation Workflow"]
@@ -68,24 +62,25 @@ flowchart TD
 
     subgraph RAG["RAG Retrieval Pipeline"]
         INGEST["Document Ingestion & Chunker"]
-        EMBED["Embeddings Generator (Gemini, 768 dimensions)"]
+        EMBED["Embeddings (FastEmbed / OpenRouter / Gemini)"]
         RETRIEVE["Semantic Context Search (Cosine Similarity)"]
         AUGMENT["Context Augmentation & Prompt Building"]
         INGEST --> EMBED --> RETRIEVE --> AUGMENT
     end
 
     subgraph Storage["Data Stores"]
-        PG[(PostgreSQL 16 DB\nUser & Resume Metadata)]
+        PG[(PostgreSQL 16 DB\nUsers, Resumes & ATS Feedback)]
         QDRANT[(Qdrant Vector DB\nChunk Vector Embeddings)]
     end
 
     subgraph Models["LLM Provider Layer"]
-        LLM["Google Gemini / Groq Cloud APIs"]
+        LLM["OpenRouter / Groq / Gemini / Mock"]
     end
 
     SPA -->|HTTP / REST| API
     API --> AUTH
     API --> PARSER_EP
+    API --> ATS_EP
     API --> RAG_EP
     API --> MATCH_EP
 
@@ -96,6 +91,7 @@ flowchart TD
     RETRIEVE --> QDRANT
     MATCH_EP --> Orchestrator
     Orchestrator --> LLM
+    ATS_EP --> LLM
     AUGMENT --> LLM
     LLM -->|Structured JSON / Text| SPA
 ```
@@ -106,41 +102,46 @@ flowchart TD
 
 ```
 ├── app/
-│   ├── main.py                  # FastAPI app entrypoint & lifespan client closing
+│   ├── main.py                  # FastAPI app entrypoint, startup checks, health endpoints
 │   ├── agents/
 │   │   ├── state.py             # LangGraph state schema definition
 │   │   └── workflow.py          # Evidence, evaluation, and validation graph
 │   ├── api/
 │   │   ├── deps.py              # Auth dependency injection (JWT candidate verification)
-│   │   ├── router.py            # Central API router
+│   │   ├── router.py            # Central API router (/api/v1)
 │   │   └── endpoints/
-│   │       ├── auth.py          # Candidate registration, JWT token generation & rate limits
-│   │       └── resumes.py       # Resume CRUD, upload, ATS scoring, JD match, and RAG chat
+│   │       ├── auth.py          # Registration, JWT token login & brute-force lockout
+│   │       └── resumes.py       # Resume CRUD, upload, ATS, bullet optimizer, JD match & RAG chat
 │   ├── core/
+│   │   ├── cache.py             # Shared bounded LRUCache helper
 │   │   ├── config.py            # Validated Pydantic environment configuration
 │   │   ├── http.py              # Shared httpx.AsyncClient pool & backoff retries
-│   │   ├── rate_limit.py        # Per-process sliding-window limiters
-│   │   ├── security.py          # Password hashing (Bcrypt) & JWT creation/decoding
+│   │   ├── rate_limit.py        # Sliding-window rate limiters & daily AI quota limiter
+│   │   ├── security.py          # Password hashing (bcrypt) & JWT creation/decoding
 │   │   ├── upload_limit.py      # Pre-multipart ASGI request-body limiter
 │   │   └── ai/
-│   │       ├── factory.py       # LLM provider factory
-│   │       ├── prompts.py       # Centralized prompt templates & safety rules
-│   │       ├── utils.py         # JSON cleanup & schema dereferencing utilities
-│   │       └── providers/       # Gemini and Groq API provider implementations
+│   │       ├── base.py          # Abstract LLMProvider interface
+│   │       ├── factory.py       # LLM provider factory (openrouter, groq, gemini, mock)
+│   │       ├── prompts.py       # Centralized prompt templates & OpenAPI-subset schemas
+│   │       ├── utils.py         # JSON extraction, schema helpers & concurrency gates
+│   │       └── providers/       # OpenRouter, Groq, Gemini, and Mock providers
 │   ├── db/                      # SQLAlchemy async session & base model setup
 │   ├── models/                  # User and Resume SQLAlchemy models
 │   ├── schemas/                 # Pydantic request/response schemas
 │   └── services/
-│       ├── ats.py               # ATS feedback generator & MD5 cache
+│       ├── ats.py               # ATS feedback generator & cache
 │       ├── chunker.py           # Paragraph & character-bounded text chunker
-│       ├── embeddings.py        # Gemini embeddings & bounded worker batching
+│       ├── embeddings.py        # FastEmbed, OpenRouter & Gemini embeddings service
 │       ├── rag.py               # Retrieval-Augmented Generation service
+│       ├── resume_ops.py        # Upload parsing/fallback & batch alignment helpers
 │       ├── vector_db.py         # Shared AsyncQdrantClient service layer
 │       └── parsers/             # PDF and DOCX document parser implementations
-├── frontend/                    # Vite + React 18 SPA Frontend Dashboard
-├── docs/                        # Three concise project reference documents
-├── curriculum/                  # Private lessons and interview preparation
-└── tests/                       # Pytest automated unit and integration tests (94 tests)
+├── alembic/                     # Database migrations (head: b2c3d4e5f6a7)
+├── deploy/                      # Caddyfile, proxy.Dockerfile, oci-setup.sh, backup.sh
+├── frontend/                    # Vite + React 18 SPA Dashboard
+├── .github/workflows/ci.yml     # GitHub Actions CI (backend tests + frontend build)
+├── docs/                        # Architecture, AI engineering, and runbook documentation
+└── tests/                       # Pytest unit, integration, and opt-in eval tests
 ```
 
 ---
@@ -167,10 +168,11 @@ docker compose up -d db qdrant
 # Activate virtual environment
 source .venv/bin/activate
 
-# Install runtime dependencies (or requirements-oci.txt if using EMBEDDING_PROVIDER=fastembed)
-pip install -r requirements.txt
+# Install runtime dependencies
+# Use requirements-oci.txt if keeping EMBEDDING_PROVIDER=fastembed from .env.example
+pip install -r requirements-oci.txt
 
-# (Development only) install test dependencies
+# Install test dependencies
 pip install -r requirements-dev.txt
 
 # Run database migrations
@@ -196,18 +198,18 @@ npm run dev
 
 Run the complete backend unit and integration test suite:
 ```bash
-./.venv/bin/pytest
+.venv/bin/python3 -m pytest -q
 ```
-All 94 test cases across agents, API endpoints, cloud configuration, parsers, RAG, resume CRUD, security, and prompt templates execute cleanly.
+All unit and integration tests across agents, API endpoints, audit regressions, batching, cloud configuration, parsers, RAG, resume CRUD, security, and prompt templates execute cleanly.
 
 For dependency, migration, frontend, and runtime checks, follow the [setup and verification runbook](docs/RUNBOOK.md). The implemented request flows, limits, and failure behavior are summarized in [Architecture](docs/ARCHITECTURE.md).
 
 ## Operational Boundaries
 
 - The supported product is candidate self-service; there are no recruiter or job-management APIs.
-- Groq can be selected for text generation, but upload and RAG embeddings still use Gemini unless `MOCK_AI=true`.
-- PDF and DOCX are the only accepted upload formats. OCR, antivirus scanning, encrypted-document processing, and file-signature verification are not implemented.
-- Uploaded file bytes are processed in memory and not retained. PostgreSQL stores extracted text and structured profile data; Qdrant stores chunk text and vectors.
-- Rate limits and ATS caching are bounded but per process. A shared store is required for consistent multi-worker enforcement.
-- Qdrant startup initialization is best effort. Write paths retry collection creation, while ATS/JD dependency failures return `503` rather than invented scores.
-- PostgreSQL and Qdrant writes are ordered and compensated, not globally atomic. See the [runbook](docs/RUNBOOK.md) for the operational boundaries.
+- `LLM_PROVIDER` (`openrouter`, `groq`, `gemini`) and `EMBEDDING_PROVIDER` (`fastembed`, `openrouter`, `gemini`) are configured independently. `QDRANT_VECTOR_SIZE` auto-defaults to `384` when `EMBEDDING_PROVIDER=fastembed` (unless explicitly set) and `768` for Gemini.
+- PDF and DOCX are the only accepted upload formats (validated by extension, magic-byte header, and 100 MB DOCX zip-bomb guard). OCR, antivirus scanning, and encrypted-document processing are not implemented.
+- Uploaded file bytes are processed in memory and not retained. PostgreSQL stores extracted text, structured profile data, ATS feedback, JD evaluation history, and application tracker records; Qdrant stores chunk text and dense/sparse vectors.
+- Per-minute rate limits, daily AI quotas, and in-memory LRU caches are per process.
+- Qdrant startup initialization is best effort. Write paths retry collection creation and validate vector dimensions; ATS, JD, bullet optimization, and RAG retrieval failures return `503` rather than invented scores.
+- PostgreSQL and Qdrant writes are ordered and compensated, not globally atomic. See the [runbook](docs/RUNBOOK.md) for operational boundaries.

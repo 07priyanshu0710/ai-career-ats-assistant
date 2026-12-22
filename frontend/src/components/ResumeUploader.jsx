@@ -3,11 +3,11 @@ import { resumeApi } from '../api/client';
 import { UploadCloud, FileText, AlertCircle, Loader2, FileCheck } from 'lucide-react';
 import SpotlightCard from './common/SpotlightCard';
 
-export default function ResumeUploader({ onResumeParsed }) {
+export default function ResumeUploader({ onResumeParsed, activeResumeId = null }) {
   const [dragActive, setDragActive] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [currentFile, setCurrentFile] = useState(null);
+  const [uploadedInfo, setUploadedInfo] = useState(null);
 
   const handleFile = async (file) => {
     if (!file) return;
@@ -16,13 +16,17 @@ export default function ResumeUploader({ onResumeParsed }) {
       setError('Only PDF (.pdf) and Word (.docx) files are supported.');
       return;
     }
+    if (file.size > 10 * 1024 * 1024) {
+      setError('File exceeds the 10 MB maximum upload limit.');
+      return;
+    }
 
     setError('');
-    setCurrentFile(file);
     setLoading(true);
 
     try {
       const parsedResume = await resumeApi.upload(file);
+      setUploadedInfo({ id: parsedResume?.id, name: file.name });
       onResumeParsed(parsedResume);
     } catch (err) {
       setError(err.message || 'Failed to upload and parse resume');
@@ -113,11 +117,11 @@ export default function ResumeUploader({ onResumeParsed }) {
         </div>
       )}
 
-      {currentFile && !loading && !error && (
+      {uploadedInfo && uploadedInfo.id === activeResumeId && !loading && !error && (
         <div className="mt-4 flex items-center justify-between p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs">
           <div className="flex items-center gap-2">
             <FileCheck size={16} />
-            <span>Active: <strong>{currentFile.name}</strong></span>
+            <span>Active: <strong>{uploadedInfo.name}</strong></span>
           </div>
           <span className="font-mono text-[10px] text-emerald-400/80 uppercase">Parsed &amp; Ready</span>
         </div>

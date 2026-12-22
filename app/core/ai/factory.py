@@ -5,6 +5,7 @@ from app.core.ai.providers.mock import MockProvider
 from app.core.ai.providers.openrouter import OpenRouterProvider
 from app.core.config import settings
 
+
 def get_llm_provider(provider_name: str = None) -> LLMProvider:
     """
     Factory function to retrieve the configured LLM provider instance.
@@ -17,11 +18,10 @@ def get_llm_provider(provider_name: str = None) -> LLMProvider:
     name = (provider_name or settings.LLM_PROVIDER).lower()
     if name == "gemini":
         return GeminiProvider()
-    elif name == "groq":
+    if name == "groq":
         return GroqProvider()
-    elif name == "openrouter":
+    if name == "openrouter":
         return OpenRouterProvider()
-    else:
-        raise ValueError(
-            f"Unknown LLM provider: {name}. Supported: 'gemini', 'groq', 'openrouter'"
-        )
+    raise ValueError(
+        f"Unknown LLM provider: {name}. Supported: 'gemini', 'groq', 'openrouter'"
+    )
