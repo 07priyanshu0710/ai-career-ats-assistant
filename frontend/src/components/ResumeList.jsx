@@ -6,6 +6,8 @@ import SpotlightCard from './common/SpotlightCard';
 export default function ResumeList({ activeResumeId, refreshKey = 0, onSelect, onDelete }) {
   const [resumes, setResumes] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
   const [error, setError] = useState('');
   const selectSeqRef = useRef(0);
 
@@ -43,13 +45,22 @@ export default function ResumeList({ activeResumeId, refreshKey = 0, onSelect, o
 
   const handleDelete = async (resumeId, e) => {
     e.stopPropagation();
+    if (deletingId === resumeId) return;
+    if (confirmDeleteId !== resumeId) {
+      setConfirmDeleteId(resumeId);
+      return;
+    }
     setError('');
+    setDeletingId(resumeId);
     try {
       await resumeApi.remove(resumeId);
       setResumes((prev) => prev.filter((r) => r.id !== resumeId));
+      setConfirmDeleteId(null);
       onDelete(resumeId);
     } catch (err) {
       setError(err.message || 'Failed to delete resume');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -120,7 +131,16 @@ export default function ResumeList({ activeResumeId, refreshKey = 0, onSelect, o
             return (
               <div
                 key={resume.id}
+                role="button"
+                tabIndex={0}
                 onClick={() => handleSelect(resume.id)}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleSelect(resume.id);
+                  }
+                }}
                 className={`group flex items-center justify-between p-3 rounded-xl border transition-all duration-200 cursor-pointer ${
                   isActive
                     ? 'border-accent/40 bg-accent/[0.10] shadow-[0_0_20px_rgba(94,106,210,0.15)]'
@@ -144,13 +164,42 @@ export default function ResumeList({ activeResumeId, refreshKey = 0, onSelect, o
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0 ml-3">
-                  <button
-                    onClick={(e) => handleDelete(resume.id, e)}
-                    className="p-1.5 rounded-lg text-foreground-subtle hover:text-red-400 hover:bg-red-500/10 transition-colors"
-                    title="Delete resume"
-                  >
-                    <Trash2 size={14} />
-                  </button>
+                  {confirmDeleteId === resume.id ? (
+                    <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        disabled={deletingId === resume.id}
+                        onClick={(e) => handleDelete(resume.id, e)}
+                        className="px-2 py-1 rounded-md text-[10px] font-mono bg-red-500/20 border border-red-500/40 text-red-300 hover:bg-red-500/30 disabled:opacity-50"
+                      >
+                        {deletingId === resume.id ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          'Confirm'
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingId === resume.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConfirmDeleteId(null);
+                        }}
+                        className="px-1.5 py-1 rounded-md text-[10px] font-mono text-foreground-muted hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={(e) => handleDelete(resume.id, e)}
+                      className="p-1.5 rounded-lg text-foreground-subtle hover:text-red-400 hover:bg-red-500/10 transition-colors"
+                      title="Delete resume"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
                   <ChevronRight size={14} className={`transition-transform duration-200 ${
                     isActive ? 'text-accent translate-x-0.5' : 'text-foreground-subtle group-hover:translate-x-0.5'
                   }`} />

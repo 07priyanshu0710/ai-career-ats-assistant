@@ -39,7 +39,7 @@ export async function request(endpoint, options = {}) {
     headers,
   });
 
-  if (response.status === 401) {
+  if (response.status === 401 && endpoint !== '/auth/token' && token === getAuthToken()) {
     removeAuthToken();
     // Let the app react (e.g. return to the login view) instead of leaving
     // the user on a dashboard whose requests keep failing.
@@ -88,6 +88,16 @@ export async function request(endpoint, options = {}) {
   return data;
 }
 
+export function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  // Defer revocation so Firefox/Safari finish reading the blob before cleanup.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 
 export const authApi = {
   register: (email, password) =>
@@ -105,6 +115,8 @@ export const authApi = {
       body: formData.toString(),
     });
   },
+  me: () => request('/auth/me'),
+  deleteAccount: () => request('/auth/me', { method: 'DELETE' }),
 };
 
 export const resumeApi = {
@@ -118,12 +130,49 @@ export const resumeApi = {
   },
   list: () => request('/resumes'),
   get: (resumeId) => request(`/resumes/${resumeId}`),
+  update: (resumeId, parsedProfile) =>
+    request(`/resumes/${resumeId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ parsed_profile: parsedProfile }),
+    }),
   remove: (resumeId) => request(`/resumes/${resumeId}`, {
     method: 'DELETE',
   }),
-  getATSFeedback: (resumeId) =>
-    request(`/resumes/${resumeId}/ats-feedback`, {
+  getATSFeedback: (resumeId, force = false) =>
+    request(`/resumes/${resumeId}/ats-feedback${force ? '?force=true' : ''}`, {
       method: 'POST',
+    }),
+  exportDocx: async (resumeId, tailoredBullets = []) => {
+    const token = getAuthToken();
+    const res = await fetch(`${API_BASE}/resumes/${resumeId}/export-docx`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ tailored_bullets: tailoredBullets }),
+    });
+    if (res.status === 401) {
+      if (token === getAuthToken()) {
+        removeAuthToken();
+        window.dispatchEvent(new Event('auth:expired'));
+      }
+      throw new Error('Session expired. Please sign in again.');
+    }
+    if (!res.ok) {
+      throw new Error('Failed to export DOCX resume');
+    }
+    return res.blob();
+  },
+  coverLetter: (resumeId, payload) =>
+    request(`/resumes/${resumeId}/cover-letter`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  interviewPrep: (resumeId, jobDescription) =>
+    request(`/resumes/${resumeId}/interview-prep`, {
+      method: 'POST',
+      body: JSON.stringify({ job_description: jobDescription }),
     }),
   matchJD: (resumeId, jobDescription) =>
     request(`/resumes/${resumeId}/match-jd`, {
@@ -135,10 +184,15 @@ export const resumeApi = {
       method: 'POST',
       body: JSON.stringify({ job_descriptions: jobDescriptions }),
     }),
-  chat: (resumeId, query) =>
+  matchHistory: (resumeId) => request(`/resumes/${resumeId}/match-history`),
+  deleteMatchHistory: (resumeId, evaluationId) =>
+    request(`/resumes/${resumeId}/match-history/${evaluationId}`, {
+      method: 'DELETE',
+    }),
+  chat: (resumeId, query, history = []) =>
     request(`/resumes/${resumeId}/chat`, {
       method: 'POST',
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, history }),
     }),
   optimizeBullet: (resumeId, bulletPoint, targetJobDescription) =>
     request(`/resumes/${resumeId}/optimize-bullet`, {
@@ -155,5 +209,23 @@ export const resumeApi = {
         bullet_points: bulletPoints,
         target_job_description: targetJobDescription || null,
       }),
+    }),
+};
+
+export const applicationsApi = {
+  list: () => request('/applications'),
+  create: (payload) =>
+    request('/applications', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  update: (id, payload) =>
+    request(`/applications/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  remove: (id) =>
+    request(`/applications/${id}`, {
+      method: 'DELETE',
     }),
 };

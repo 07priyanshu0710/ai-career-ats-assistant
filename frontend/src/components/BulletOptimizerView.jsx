@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
-import { resumeApi } from '../api/client';
-import { Wand2, Copy, Check, Sparkles, TrendingUp, Target, Zap, Loader2, ListPlus } from 'lucide-react';
+import { resumeApi, triggerBlobDownload } from '../api/client';
+import { Wand2, Copy, Check, Sparkles, TrendingUp, Target, Zap, Loader2, ListPlus, Download, ArrowRight } from 'lucide-react';
 import SpotlightCard from './common/SpotlightCard';
 
 function extractExperienceBullets(parsedProfile) {
@@ -9,8 +9,12 @@ function extractExperienceBullets(parsedProfile) {
   for (const exp of parsedProfile.experience) {
     const desc = (exp?.description || '').trim();
     if (!desc) continue;
-    const parts = desc
-      .split(/\n+|(?<=[.!?])\s+/)
+    // Split on newlines or bullet markers first; only split sentences after a
+    // non-abbreviation word ending in [.!?] followed by whitespace + uppercase/bullet.
+    const rawLines = desc.includes('\n')
+      ? desc.split(/\n+/)
+      : desc.split(/(?<!\be\.g|\bi\.e|\betc|\bvs|\bDr|\bMr|\bMs)(?<=[.!?])\s+(?=[A-Z\-\*\u2022])/);
+    const parts = rawLines
       .map((s) => s.replace(/^[\-\*\u2022\d\.\)\s]+/, '').trim())
       .filter((s) => s.length >= 12);
     for (const p of parts) {
@@ -21,13 +25,17 @@ function extractExperienceBullets(parsedProfile) {
   return bullets;
 }
 
-export default function BulletOptimizerView({ resumeId, parsedProfile }) {
+export default function BulletOptimizerView({ resumeId, parsedProfile, sharedTargetJD, onTargetJDChange }) {
   const [bulletInput, setBulletInput] = useState('');
-  const [targetJD, setTargetJD] = useState('');
+  const [localTargetJD, setLocalTargetJD] = useState('');
+  const targetJD = sharedTargetJD !== undefined ? sharedTargetJD : localTargetJD;
+  const setTargetJD = onTargetJDChange || setLocalTargetJD;
   const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState(null);
   const [results, setResults] = useState([]);
   const [copiedKey, setCopiedKey] = useState(null);
+  const [selectedRewrites, setSelectedRewrites] = useState({});
 
   const importedBullets = useMemo(() => extractExperienceBullets(parsedProfile), [parsedProfile]);
 
@@ -56,9 +64,14 @@ export default function BulletOptimizerView({ resumeId, parsedProfile }) {
       setError('Batch optimization supports up to 10 bullet points per call.');
       return;
     }
+    if (parsedLines.some((line) => line.length > 2000)) {
+      setError('Each bullet point must be 2,000 characters or fewer.');
+      return;
+    }
 
     setLoading(true);
     setError(null);
+    setSelectedRewrites({});
 
     try {
       if (parsedLines.length === 1) {
@@ -81,6 +94,36 @@ export default function BulletOptimizerView({ resumeId, parsedProfile }) {
     }
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 2000);
+  };
+
+  const toggleSelectRewrite = (original, rewritten) => {
+    setSelectedRewrites((prev) => {
+      if (prev[original] === rewritten) {
+        const next = { ...prev };
+        delete next[original];
+        return next;
+      }
+      return { ...prev, [original]: rewritten };
+    });
+  };
+
+  const tailoredPairs = Object.entries(selectedRewrites).map(([original, rewritten]) => ({
+    original,
+    rewritten,
+  }));
+
+  const handleExportDocx = async () => {
+    if (!resumeId || exporting) return;
+    setExporting(true);
+    setError(null);
+    try {
+      const blob = await resumeApi.exportDocx(resumeId, tailoredPairs);
+      triggerBlobDownload(blob, `resume-${resumeId}-tailored.docx`);
+    } catch (err) {
+      setError(err.message || 'Failed to export DOCX resume.');
+    } finally {
+      setExporting(false);
+    }
   };
 
   const getBadgeForType = (type) => {
@@ -148,6 +191,7 @@ export default function BulletOptimizerView({ resumeId, parsedProfile }) {
           </div>
           <textarea
             rows={3}
+            maxLength={20000}
             required
             placeholder={'Worked on backend microservices and helped improve database queries.\nLed migration of legacy cron jobs to async workers.'}
             value={bulletInput}
@@ -159,10 +203,13 @@ export default function BulletOptimizerView({ resumeId, parsedProfile }) {
         <div>
           <label className="block text-xs font-medium text-foreground-muted mb-1.5 flex items-center justify-between">
             <span>Target Role or Keywords</span>
-            <span className="text-[10px] font-mono text-foreground-subtle">Optional</span>
+            <span className="text-[10px] font-mono text-foreground-subtle">
+              Optional &bull; {targetJD.length}/3000
+            </span>
           </label>
           <textarea
             rows={2}
+            maxLength={3000}
             placeholder="e.g. High-throughput distributed systems, PostgreSQL query plan optimization..."
             value={targetJD}
             onChange={(e) => setTargetJD(e.target.value)}
@@ -237,25 +284,43 @@ export default function BulletOptimizerView({ resumeId, parsedProfile }) {
                           <span>{badge.label}</span>
                         </span>
 
-                        <button
-                          type="button"
-                          onClick={() => handleCopy(item.rewritten_bullet, key)}
-                          className={`btn-ghost text-xs px-2.5 py-1 ${
-                            isCopied ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20' : ''
-                          }`}
-                        >
-                          {isCopied ? (
-                            <>
-                              <Check size={13} />
-                              <span>Copied</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy size={13} />
-                              <span>Copy</span>
-                            </>
-                          )}
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleSelectRewrite(group.original_bullet, item.rewritten_bullet)}
+                            className={`btn-ghost text-xs px-2 py-1 ${
+                              selectedRewrites[group.original_bullet] === item.rewritten_bullet
+                                ? 'text-accent-bright bg-accent/15 border border-accent/30'
+                                : ''
+                            }`}
+                          >
+                            <span>
+                              {selectedRewrites[group.original_bullet] === item.rewritten_bullet
+                                ? 'Selected for Export'
+                                : 'Use in Export'}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleCopy(item.rewritten_bullet, key)}
+                            className={`btn-ghost text-xs px-2.5 py-1 ${
+                              isCopied ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20' : ''
+                            }`}
+                          >
+                            {isCopied ? (
+                              <>
+                                <Check size={13} />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy size={13} />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
                       </div>
 
                       <p className="text-xs sm:text-sm text-foreground leading-relaxed mb-3">
@@ -273,6 +338,41 @@ export default function BulletOptimizerView({ resumeId, parsedProfile }) {
               </div>
             </div>
           ))}
+
+          {tailoredPairs.length > 0 && (
+            <div className="p-4 rounded-xl bg-accent/[0.05] border border-accent/25 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-xs font-semibold text-white uppercase tracking-wider font-mono">
+                    Tailored Resume Diff ({tailoredPairs.length} applied)
+                  </h4>
+                  <p className="text-[11px] text-foreground-muted">
+                    Single-column ATS-safe DOCX export replaces matched bullets automatically.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportDocx}
+                  disabled={exporting}
+                  className="btn-primary text-xs py-1.5 px-3 shrink-0"
+                >
+                  {exporting ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                  <span>Export Tailored DOCX</span>
+                </button>
+              </div>
+              <div className="space-y-2">
+                {tailoredPairs.map((pair, pIdx) => (
+                  <div key={pIdx} className="p-2.5 rounded-lg bg-[#09090d] border border-white/[0.06] text-[11px] space-y-1">
+                    <p className="text-red-300/80 line-through">{pair.original}</p>
+                    <p className="text-emerald-300 flex items-start gap-1.5">
+                      <ArrowRight size={12} className="shrink-0 mt-0.5" />
+                      <span>{pair.rewritten}</span>
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </SpotlightCard>

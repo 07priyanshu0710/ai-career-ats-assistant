@@ -6,6 +6,23 @@ testable, and easier to tune. Shared rules (JSON-only output, no
 fabrication, untrusted-data handling) are defined once and reused.
 """
 
+import re
+from typing import Dict, List
+
+# Stop at the next angle bracket to avoid rescanning input after unclosed tags.
+_FENCE_TAG_RE = re.compile(
+    r"</?\s*(resume_text|structured_profile|raw_text|layout_diagnostics|context|"
+    r"conversation_history|query|job_description|job_descriptions|candidate_profile|"
+    r"keyword_overlap|original_bullet_point|original_bullet_points|target_job_description)\b[^<>]*>?",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_xml_delimiters(text: str) -> str:
+    """Neutralize prompt XML fence tags inside untrusted user input."""
+    return _FENCE_TAG_RE.sub(lambda m: f"[{m.group(0).strip('<>')}]", text or "")
+
+
 JSON_ONLY_RULE = (
     "Respond with ONLY a valid JSON object matching the schema. Do not wrap it in "
     "markdown code fences (``` or ```json), do not include commentary, explanations, "
@@ -53,15 +70,18 @@ def resume_extraction_system_prompt() -> str:
 # extraction slice near 4K input tokens leaves room for instructions, schema,
 # reasoning, and output while retaining the most relevant resume content.
 _MAX_RAW_TEXT_CHARS = 16000
+MAX_PROMPT_RAW_TEXT_CHARS = _MAX_RAW_TEXT_CHARS
+_MAX_ATS_RAW_TEXT_CHARS = 12000
 # Must be >= the API-side limit on job descriptions (10000 chars) so that
 # validated input is never silently truncated during evaluation.
 _MAX_JOB_DESCRIPTION_CHARS = 10000
 
 
 def resume_extraction_user_prompt(raw_text: str) -> str:
+    safe_text = _sanitize_xml_delimiters(raw_text[:_MAX_RAW_TEXT_CHARS])
     return (
         "Extract the candidate profile from the resume text below.\n\n"
-        f"<resume_text>\n{raw_text[:_MAX_RAW_TEXT_CHARS]}\n</resume_text>\n\n"
+        f"<resume_text>\n{safe_text}\n</resume_text>\n\n"
         "Return the populated candidate profile JSON."
     )
 
@@ -85,11 +105,23 @@ def ats_feedback_system_prompt() -> str:
     )
 
 
-def ats_feedback_user_prompt(resume_summary: str, raw_text: str) -> str:
+def ats_feedback_user_prompt(
+    resume_summary: str,
+    raw_text: str,
+    layout_summary: str | None = None,
+) -> str:
+    safe_summary = _sanitize_xml_delimiters(resume_summary)
+    safe_raw = _sanitize_xml_delimiters(raw_text[:_MAX_ATS_RAW_TEXT_CHARS])
+    layout_block = ""
+    if layout_summary and layout_summary.strip():
+        layout_block = (
+            f"<layout_diagnostics>\n{_sanitize_xml_delimiters(layout_summary.strip())}\n</layout_diagnostics>\n\n"
+        )
     return (
         "Evaluate this candidate's resume for ATS readiness.\n\n"
-        f"<structured_profile>\n{resume_summary}\n</structured_profile>\n\n"
-        f"<raw_text>\n{raw_text[:4000]}\n</raw_text>\n\n"
+        f"{layout_block}"
+        f"<structured_profile>\n{safe_summary}\n</structured_profile>\n\n"
+        f"<raw_text>\n{safe_raw}\n</raw_text>\n\n"
         "Provide the ATS score and detailed, evidence-based feedback."
     )
 
@@ -115,10 +147,31 @@ def rag_chat_system_prompt() -> str:
     )
 
 
-def rag_chat_user_prompt(context_string: str, query: str) -> str:
+def rag_chat_user_prompt(
+    context_string: str,
+    query: str,
+    history: List[Dict[str, str]] | None = None,
+) -> str:
+    safe_ctx = _sanitize_xml_delimiters(context_string)
+    safe_query = _sanitize_xml_delimiters(query)
+    history_block = ""
+    if history:
+        turns = []
+        for turn in history[-6:]:
+            role = "Candidate" if turn.get("role") == "user" else "Advisor"
+            content = _sanitize_xml_delimiters(str(turn.get("content") or "")[:1000])
+            if content:
+                turns.append(f"{role}: {content}")
+        if turns:
+            history_block = (
+                "<conversation_history>\n"
+                + "\n".join(turns)
+                + "\n</conversation_history>\n\n"
+            )
     return (
-        f"<context>\n{context_string}\n</context>\n\n"
-        f"<query>\n{query}\n</query>\n\n"
+        f"<context>\n{safe_ctx}\n</context>\n\n"
+        f"{history_block}"
+        f"<query>\n{safe_query}\n</query>\n\n"
         "Answer the query using only the context above."
     )
 
@@ -130,9 +183,11 @@ def rag_chat_user_prompt(context_string: str, query: str) -> str:
 def evaluator_system_prompt() -> str:
     return (
         "You are an expert ATS (Applicant Tracking System) scoring engine. Compare the candidate "
-        "profile against the job description and return a JSON object with exactly two keys:\n"
+        "profile against the job description and return a JSON object with:\n"
         "  - \"score\": a float between 0.0 and 100.0 representing the match percentage\n"
-        "  - \"reasoning\": a brief 2-3 sentence explanation of the score\n\n"
+        "  - \"reasoning\": a brief 2-3 sentence explanation of the score\n"
+        "  - \"matched_skills\": list of JD skills/keywords evidenced in the candidate profile\n"
+        "  - \"missing_keywords\": list of important JD skills/keywords absent from the profile\n\n"
         "Scoring guidance:\n"
         "1. Weight skills overlap most heavily, then experience relevance and education fit.\n"
         "2. Score only what is evidenced in the candidate profile - do not give credit for "
@@ -144,11 +199,21 @@ def evaluator_system_prompt() -> str:
     )
 
 
-def evaluator_user_prompt(job_description: str, candidate_summary: str) -> str:
+def evaluator_user_prompt(
+    job_description: str,
+    candidate_summary: str,
+    overlap_hint: str | None = None,
+) -> str:
+    safe_jd = _sanitize_xml_delimiters(job_description[:_MAX_JOB_DESCRIPTION_CHARS])
+    safe_summary = _sanitize_xml_delimiters(candidate_summary)
+    hint_block = ""
+    if overlap_hint and overlap_hint.strip():
+        hint_block = f"<keyword_overlap>\n{_sanitize_xml_delimiters(overlap_hint.strip())}\n</keyword_overlap>\n\n"
     return (
         "Evaluate how well this candidate matches the job.\n\n"
-        f"<job_description>\n{job_description[:_MAX_JOB_DESCRIPTION_CHARS]}\n</job_description>\n\n"
-        f"<candidate_profile>\n{candidate_summary}\n</candidate_profile>\n\n"
+        f"<job_description>\n{safe_jd}\n</job_description>\n\n"
+        f"<candidate_profile>\n{safe_summary}\n</candidate_profile>\n\n"
+        f"{hint_block}"
         "Return your assessment as JSON."
     )
 
@@ -175,14 +240,16 @@ def bullet_optimizer_system_prompt() -> str:
 
 
 def bullet_optimizer_user_prompt(bullet_point: str, target_job_description: str = None) -> str:
+    safe_bullet = _sanitize_xml_delimiters(bullet_point[:2000])
     parts = [
         "Rewrite and optimize the following resume bullet point:\n\n",
-        f"<original_bullet_point>\n{bullet_point[:2000]}\n</original_bullet_point>\n"
+        f"<original_bullet_point>\n{safe_bullet}\n</original_bullet_point>\n"
     ]
     if target_job_description and target_job_description.strip():
+        safe_jd = _sanitize_xml_delimiters(target_job_description[:3000])
         parts.append(
             f"\nAlign key terms with this Target Job Description:\n"
-            f"<target_job_description>\n{target_job_description[:3000]}\n</target_job_description>\n"
+            f"<target_job_description>\n{safe_jd}\n</target_job_description>\n"
         )
     parts.append("\nReturn 3 optimized variations matching the JSON schema.")
     return "".join(parts)
@@ -211,6 +278,7 @@ RESUME_EXTRACTION_SCHEMA = {
     "type": "object",
     "properties": {
         "name": {"type": "string", "description": "Full legal name of the candidate"},
+        "summary": {"type": "string", "description": "Professional summary or objective statement"},
         "contact": {
             "type": "object",
             "properties": {
@@ -218,6 +286,8 @@ RESUME_EXTRACTION_SCHEMA = {
                 "phone": {"type": "string", "description": "Primary contact phone number"},
                 "location": {"type": "string", "description": "City and state/country of residence"},
                 "linkedin": {"type": "string", "description": "URL of the candidate's LinkedIn profile"},
+                "github": {"type": "string", "description": "URL of the candidate's GitHub profile"},
+                "website": {"type": "string", "description": "URL of the candidate's portfolio or website"},
             },
         },
         "education": {
@@ -244,6 +314,22 @@ RESUME_EXTRACTION_SCHEMA = {
                     "description": {"type": "string", "description": "Responsibilities and achievements"},
                 },
             },
+        },
+        "projects": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Project title"},
+                    "description": {"type": "string", "description": "Summary of project and outcomes"},
+                    "technologies": {"type": "array", "items": {"type": "string"}},
+                    "url": {"type": "string", "description": "Repository or live URL"},
+                },
+            },
+        },
+        "certifications": {
+            "type": "array",
+            "items": {"type": "string"},
         },
         "skills": {
             "type": "object",
@@ -279,8 +365,10 @@ EVALUATOR_SCHEMA = {
     "properties": {
         "score": {"type": "number", "description": "Match score between 0 and 100"},
         "reasoning": {"type": "string", "description": "Brief explanation citing specific skills or experience"},
+        "matched_skills": {"type": "array", "items": {"type": "string"}, "description": "JD skills present in profile"},
+        "missing_keywords": {"type": "array", "items": {"type": "string"}, "description": "Important JD skills missing from profile"},
     },
-    "required": ["score", "reasoning"],
+    "required": ["score", "reasoning", "matched_skills", "missing_keywords"],
 }
 
 BULLET_OPTIMIZATION_SCHEMA = {
@@ -329,9 +417,10 @@ def combined_upload_ats_system_prompt() -> str:
 
 
 def combined_upload_ats_user_prompt(raw_text: str) -> str:
+    safe_text = _sanitize_xml_delimiters(raw_text[:_MAX_RAW_TEXT_CHARS])
     return (
         "Extract the structured candidate profile and generate ATS readiness feedback from the resume below.\n\n"
-        f"<resume_text>\n{raw_text[:_MAX_RAW_TEXT_CHARS]}\n</resume_text>\n\n"
+        f"<resume_text>\n{safe_text}\n</resume_text>\n\n"
         "Return a JSON object with 'profile' and 'ats_feedback'."
     )
 
@@ -369,16 +458,17 @@ def batch_bullet_optimizer_user_prompt(
     bullet_points: list[str], target_job_description: str = None
 ) -> str:
     bullet_lines = "\n".join(
-        f"[{idx}] {bullet[:2000]}" for idx, bullet in enumerate(bullet_points[:10])
+        f"[{idx}] {_sanitize_xml_delimiters(bullet[:2000])}" for idx, bullet in enumerate(bullet_points[:10])
     )
     parts = [
         "Rewrite and optimize all of the following resume bullet points:\n\n",
         f"<original_bullet_points>\n{bullet_lines}\n</original_bullet_points>\n",
     ]
     if target_job_description and target_job_description.strip():
+        safe_jd = _sanitize_xml_delimiters(target_job_description[:3000])
         parts.append(
             f"\nAlign key terms with this Target Job Description:\n"
-            f"<target_job_description>\n{target_job_description[:3000]}\n</target_job_description>\n"
+            f"<target_job_description>\n{safe_jd}\n</target_job_description>\n"
         )
     parts.append("\nReturn a JSON object with 'results' containing 3 variations for each bullet.")
     return "".join(parts)
@@ -424,12 +514,13 @@ def batch_evaluator_system_prompt() -> str:
 def batch_evaluator_user_prompt(job_descriptions: list[str], candidate_summary: str) -> str:
     per_jd_limit = max(4000, _MAX_JOB_DESCRIPTION_CHARS // max(1, len(job_descriptions[:5])))
     jd_blocks = "\n\n".join(
-        f"[JD {idx}]\n{jd[:per_jd_limit]}" for idx, jd in enumerate(job_descriptions[:5])
+        f"[JD {idx}]\n{_sanitize_xml_delimiters(jd[:per_jd_limit])}" for idx, jd in enumerate(job_descriptions[:5])
     )
+    safe_summary = _sanitize_xml_delimiters(candidate_summary)
     return (
         "Evaluate how well this candidate matches each numbered job description.\n\n"
         f"<job_descriptions>\n{jd_blocks}\n</job_descriptions>\n\n"
-        f"<candidate_profile>\n{candidate_summary}\n</candidate_profile>\n\n"
+        f"<candidate_profile>\n{safe_summary}\n</candidate_profile>\n\n"
         "Return a JSON object with 'results' containing one assessment per JD index."
     )
 
@@ -445,10 +536,99 @@ BATCH_EVALUATOR_SCHEMA = {
                     "index": {"type": "integer"},
                     "score": {"type": "number"},
                     "reasoning": {"type": "string"},
+                    "matched_skills": {"type": "array", "items": {"type": "string"}},
+                    "missing_keywords": {"type": "array", "items": {"type": "string"}},
                 },
-                "required": ["index", "score", "reasoning"],
+                "required": ["index", "score", "reasoning", "matched_skills", "missing_keywords"],
             },
         }
     },
     "required": ["results"],
+}
+
+
+# ---------------------------------------------------------------------------
+# JD-grounded cover letter & STAR interview prep (user-triggered)
+# ---------------------------------------------------------------------------
+
+def cover_letter_system_prompt() -> str:
+    return (
+        "You are an expert career coach writing concise, tailored cover letters.\n\n"
+        f"Rules:\n"
+        f"1. {NO_FABRICATION_RULE}\n"
+        "2. Connect 2-3 specific achievements or skills from the candidate profile to the target JD.\n"
+        "3. Keep it crisp (3-4 short paragraphs, under 320 words), natural, and free of buzzword fluff.\n"
+        f"4. {JSON_ONLY_RULE}"
+    )
+
+
+def cover_letter_user_prompt(
+    candidate_summary: str,
+    job_description: str,
+    company_name: str | None = None,
+    role_title: str | None = None,
+    tone: str = "professional",
+) -> str:
+    safe_summary = _sanitize_xml_delimiters(candidate_summary)
+    safe_jd = _sanitize_xml_delimiters(job_description[:_MAX_JOB_DESCRIPTION_CHARS])
+    target = " / ".join(p for p in (role_title, company_name) if p) or "Target Role"
+    return (
+        f"Write a {tone} cover letter for: {_sanitize_xml_delimiters(target)}.\n\n"
+        f"<candidate_profile>\n{safe_summary}\n</candidate_profile>\n\n"
+        f"<job_description>\n{safe_jd}\n</job_description>\n\n"
+        "Return JSON with 'cover_letter'."
+    )
+
+
+COVER_LETTER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "cover_letter": {"type": "string", "description": "Tailored, evidence-grounded cover letter text"}
+    },
+    "required": ["cover_letter"],
+}
+
+
+def interview_prep_system_prompt() -> str:
+    return (
+        "You are a senior technical hiring interviewer and career coach.\n"
+        "Generate 4 high-signal interview questions tailored to the candidate's profile and target JD, "
+        "along with STAR talking points grounded strictly in the resume.\n\n"
+        f"Rules:\n"
+        f"1. {NO_FABRICATION_RULE}\n"
+        "2. Include a mix of technical depth and behavioral/gap-probing questions.\n"
+        "3. Keep each star_outline concise (2-3 sentences referencing real profile experience).\n"
+        f"4. {JSON_ONLY_RULE}"
+    )
+
+
+def interview_prep_user_prompt(candidate_summary: str, job_description: str) -> str:
+    safe_summary = _sanitize_xml_delimiters(candidate_summary)
+    safe_jd = _sanitize_xml_delimiters(job_description[:_MAX_JOB_DESCRIPTION_CHARS])
+    return (
+        "Generate 4 tailored interview prep questions with STAR talking points.\n\n"
+        f"<candidate_profile>\n{safe_summary}\n</candidate_profile>\n\n"
+        f"<job_description>\n{safe_jd}\n</job_description>\n\n"
+        "Return JSON with 'questions'."
+    )
+
+
+INTERVIEW_PREP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "questions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "category": {"type": "string"},
+                    "focus_skill": {"type": "string"},
+                    "star_outline": {"type": "string"},
+                },
+                "required": ["question", "category", "focus_skill", "star_outline"],
+            },
+        }
+    },
+    "required": ["questions"],
 }

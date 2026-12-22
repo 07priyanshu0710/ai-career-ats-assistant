@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import AuthView from './components/AuthView';
 import ResumeUploader from './components/ResumeUploader';
 import ResumeList from './components/ResumeList';
@@ -6,10 +6,14 @@ import ATSFeedbackView from './components/ATSFeedbackView';
 import JDMatchView from './components/JDMatchView';
 import CareerChatView from './components/CareerChatView';
 import BulletOptimizerView from './components/BulletOptimizerView';
+import ProfileEditorPanel from './components/ProfileEditorPanel';
+import CareerKitPanel from './components/CareerKitPanel';
 import AmbientBackground from './components/common/AmbientBackground';
 import SpotlightCard from './components/common/SpotlightCard';
-import { getAuthToken, removeAuthToken } from './api/client';
-import { Sparkles, LogOut, UserCheck, Shield, Zap, MessageSquare } from 'lucide-react';
+import { authApi, getAuthToken, removeAuthToken, resumeApi } from './api/client';
+import { Sparkles, LogOut, UserCheck, Shield, Zap, MessageSquare, Pencil, AlertTriangle, Trash2 } from 'lucide-react';
+
+const ACTIVE_RESUME_KEY = 'active_resume_id';
 
 function getCandidateInfo(activeResume) {
   if (!activeResume) return null;
@@ -33,55 +37,127 @@ function getCandidateInfo(activeResume) {
 export default function App() {
   const [userEmail, setUserEmail] = useState('');
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [activeResume, setActiveResume] = useState(null);
   const [libraryRefreshKey, setLibraryRefreshKey] = useState(0);
+  const [showProfilePanel, setShowProfilePanel] = useState(false);
+  const [sharedTargetJD, setSharedTargetJD] = useState('');
+  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
+  const [accountError, setAccountError] = useState('');
+  const sessionGeneration = useRef(0);
+
+  const selectActiveResume = (resumeObj) => {
+    setActiveResume(resumeObj);
+    if (resumeObj?.id) {
+      localStorage.setItem(ACTIVE_RESUME_KEY, String(resumeObj.id));
+    } else {
+      localStorage.removeItem(ACTIVE_RESUME_KEY);
+    }
+  };
 
   useEffect(() => {
     const token = getAuthToken();
-    if (token) {
-      setIsAuthenticated(true);
+    if (!token) return;
+    const generation = sessionGeneration.current;
+    let cancelled = false;
+    const isCurrentSession = () =>
+      !cancelled && sessionGeneration.current === generation && getAuthToken() === token;
+
+    setIsAuthenticated(true);
+    authApi.me().then((me) => {
+      if (isCurrentSession()) setUserEmail(me?.email || '');
+    }).catch(() => {});
+    const savedId = localStorage.getItem(ACTIVE_RESUME_KEY);
+    if (savedId) {
+      const isCurrentSelection = () =>
+        isCurrentSession() && localStorage.getItem(ACTIVE_RESUME_KEY) === savedId;
+      resumeApi.get(savedId).then((resume) => {
+        if (isCurrentSelection()) setActiveResume(resume);
+      }).catch(() => {
+        if (isCurrentSelection()) localStorage.removeItem(ACTIVE_RESUME_KEY);
+      });
     }
+    return () => { cancelled = true; };
   }, []);
 
   // Expired/invalid session (401 from API) returns user to login view
   useEffect(() => {
     const onAuthExpired = () => {
+      sessionGeneration.current += 1;
+      setSharedTargetJD('');
       removeAuthToken();
+      localStorage.removeItem(ACTIVE_RESUME_KEY);
       setIsAuthenticated(false);
+      setSessionExpired(true);
       setActiveResume(null);
       setUserEmail('');
     };
     window.addEventListener('auth:expired', onAuthExpired);
-    return () => window.removeEventListener('auth:expired', onAuthExpired);
+    return () => {
+      window.removeEventListener('auth:expired', onAuthExpired);
+    };
   }, []);
 
   const handleLoginSuccess = (email) => {
+    sessionGeneration.current += 1;
     setUserEmail(email);
+    setSessionExpired(false);
     setIsAuthenticated(true);
   };
 
   const handleLogout = () => {
+    sessionGeneration.current += 1;
+    setSharedTargetJD('');
     removeAuthToken();
+    localStorage.removeItem(ACTIVE_RESUME_KEY);
     setIsAuthenticated(false);
+    setSessionExpired(false);
     setActiveResume(null);
     setUserEmail('');
+    setConfirmDeleteAccount(false);
+    setAccountError('');
+  };
+
+  const handleDeleteAccount = async () => {
+    setAccountError('');
+    try {
+      await authApi.deleteAccount();
+      handleLogout();
+    } catch (err) {
+      setConfirmDeleteAccount(false);
+      setAccountError(err?.message || 'Failed to delete account. Please try again.');
+    }
   };
 
   const handleResumeParsed = (parsedResume) => {
-    setActiveResume(parsedResume);
+    selectActiveResume(parsedResume);
+    setShowProfilePanel(false);
+    setLibraryRefreshKey((prev) => prev + 1);
+  };
+
+  const handleProfileSaved = (updatedDetail) => {
+    setActiveResume((current) => {
+      if (current?.id !== updatedDetail.id) return current;
+      return {
+        ...updatedDetail,
+        text_truncated: updatedDetail.text_truncated ?? current.text_truncated ?? false,
+        atsRevision: (current.atsRevision ?? 0) + 1,
+      };
+    });
     setLibraryRefreshKey((prev) => prev + 1);
   };
 
   const handleResumeDeleted = (resumeId) => {
     if (activeResume?.id === resumeId) {
-      setActiveResume(null);
+      selectActiveResume(null);
+      setShowProfilePanel(false);
     }
   };
 
   const candidate = getCandidateInfo(activeResume);
 
   if (!isAuthenticated) {
-    return <AuthView onLoginSuccess={handleLoginSuccess} />;
+    return <AuthView onLoginSuccess={handleLoginSuccess} sessionExpired={sessionExpired} />;
   }
 
   return (
@@ -108,12 +184,39 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
             {userEmail && (
               <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white/[0.04] border border-white/[0.08] text-xs font-mono text-foreground-muted">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                 <span>{userEmail}</span>
               </div>
+            )}
+            {confirmDeleteAccount ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleDeleteAccount}
+                  className="btn-secondary text-[11px] py-1 px-2 text-red-400 border-red-500/40"
+                >
+                  Confirm Delete
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteAccount(false)}
+                  className="btn-ghost text-[11px] py-1 px-2"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteAccount(true)}
+                className="btn-ghost text-xs py-1.5 px-2 hover:text-red-400"
+                title="Delete account and all resumes"
+              >
+                <Trash2 size={13} />
+              </button>
             )}
             <button
               onClick={handleLogout}
@@ -129,16 +232,31 @@ export default function App() {
 
       {/* Main Container */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+        {accountError && (
+          <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs">
+            <span className="flex items-center gap-2">
+              <AlertTriangle size={14} className="shrink-0" />
+              <span>{accountError}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setAccountError('')}
+              className="btn-ghost text-[11px] py-0.5 px-2"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {/* Ingestion & Library Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           <div className="lg:col-span-7">
-            <ResumeUploader onResumeParsed={handleResumeParsed} />
+            <ResumeUploader onResumeParsed={handleResumeParsed} activeResumeId={activeResume?.id || null} />
           </div>
           <div className="lg:col-span-5">
             <ResumeList
               activeResumeId={activeResume?.id}
               refreshKey={libraryRefreshKey}
-              onSelect={setActiveResume}
+              onSelect={selectActiveResume}
               onDelete={handleResumeDeleted}
             />
           </div>
@@ -167,28 +285,54 @@ export default function App() {
                   <p className="text-xs text-foreground-muted mt-1">
                     Candidate profile parsed, indexed, and ready for evidence-based analysis.
                   </p>
+                  {activeResume?.text_truncated && (
+                    <p className="text-[11px] text-amber-400 mt-1 flex items-center gap-1.5">
+                      <AlertTriangle size={12} />
+                      <span>Resume exceeded 16,000 characters during AI extraction — verify lower-page details in Profile Editor.</span>
+                    </p>
+                  )}
                 </div>
               </div>
 
-              {candidate.skills.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 max-w-xl md:justify-end">
-                  {candidate.skills.slice(0, 8).map((skill, index) => (
-                    <span
-                      key={index}
-                      className="px-2.5 py-1 rounded-md text-[11px] font-mono bg-white/[0.04] border border-white/[0.08] text-foreground-subtle hover:text-white transition-colors"
-                    >
-                      {skill}
-                    </span>
-                  ))}
-                  {candidate.skills.length > 8 && (
-                    <span className="px-2 py-1 rounded-md text-[11px] font-mono bg-white/[0.02] border border-white/[0.05] text-foreground-muted">
-                      +{candidate.skills.length - 8} more
-                    </span>
-                  )}
-                </div>
-              )}
+              <div className="flex flex-col items-start md:items-end gap-2">
+                {candidate.skills.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 max-w-xl md:justify-end">
+                    {candidate.skills.slice(0, 8).map((skill, index) => (
+                      <span
+                        key={index}
+                        className="px-2.5 py-1 rounded-md text-[11px] font-mono bg-white/[0.04] border border-white/[0.08] text-foreground-subtle hover:text-white transition-colors"
+                      >
+                        {skill}
+                      </span>
+                    ))}
+                    {candidate.skills.length > 8 && (
+                      <span className="px-2 py-1 rounded-md text-[11px] font-mono bg-white/[0.02] border border-white/[0.05] text-foreground-muted">
+                        +{candidate.skills.length - 8} more
+                      </span>
+                    )}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowProfilePanel((prev) => !prev)}
+                  className="btn-secondary text-xs py-1.5 px-3"
+                >
+                  <Pencil size={12} />
+                  <span>{showProfilePanel ? 'Hide Profile Editor' : 'Inspect / Edit Profile'}</span>
+                </button>
+              </div>
             </div>
           </SpotlightCard>
+        )}
+
+        {activeResume && showProfilePanel && (
+          <ProfileEditorPanel
+            key={`profile-${activeResume.id}`}
+            resumeId={activeResume.id}
+            parsedProfile={activeResume.parsed_profile || activeResume.parsed_data}
+            onSaved={handleProfileSaved}
+            onClose={() => setShowProfilePanel(false)}
+          />
         )}
 
         {/* Intelligence Suites */}
@@ -197,13 +341,18 @@ export default function App() {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
               <div className="lg:col-span-6">
                 <ATSFeedbackView
-                  key={`ats-${activeResume.id}`}
+                  key={`ats-${activeResume.id}-${activeResume.atsRevision ?? 0}`}
                   resumeId={activeResume.id}
                   initialFeedback={activeResume.ats_feedback || null}
                 />
               </div>
               <div className="lg:col-span-6">
-                <JDMatchView key={`jd-${activeResume.id}`} resumeId={activeResume.id} />
+                <JDMatchView
+                  key={`jd-${activeResume.id}`}
+                  resumeId={activeResume.id}
+                  targetJD={sharedTargetJD}
+                  onTargetJDChange={setSharedTargetJD}
+                />
               </div>
             </div>
 
@@ -213,12 +362,21 @@ export default function App() {
                   key={`optimizer-${activeResume.id}`}
                   resumeId={activeResume.id}
                   parsedProfile={activeResume.parsed_profile || activeResume.parsed_data}
+                  sharedTargetJD={sharedTargetJD}
+                  onTargetJDChange={setSharedTargetJD}
                 />
               </div>
               <div className="lg:col-span-5">
                 <CareerChatView key={`chat-${activeResume.id}`} resumeId={activeResume.id} />
               </div>
             </div>
+
+            <CareerKitPanel
+              key={`kit-${activeResume.id}`}
+              resumeId={activeResume.id}
+              targetJD={sharedTargetJD}
+              onTargetJDChange={setSharedTargetJD}
+            />
           </div>
         ) : (
           <SpotlightCard className="p-8 sm:p-12 text-center">

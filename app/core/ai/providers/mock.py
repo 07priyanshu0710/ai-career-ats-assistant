@@ -52,7 +52,9 @@ _ATS_MOCK = {
 
 _EVALUATOR_MOCK = {
     "score": 75.0,
-    "reasoning": "Mock evaluation (MOCK_AI mode): a live LLM is not invoked, so the score is a fixed stand-in."
+    "reasoning": "Mock evaluation (MOCK_AI mode): a live LLM is not invoked, so the score is a fixed stand-in.",
+    "matched_skills": ["Python", "FastAPI"],
+    "missing_keywords": [],
 }
 
 _BULLET_VARIATIONS = [
@@ -161,6 +163,8 @@ class MockProvider(LLMProvider):
                             "index": idx,
                             "score": _EVALUATOR_MOCK["score"],
                             "reasoning": _EVALUATOR_MOCK["reasoning"],
+                            "matched_skills": _EVALUATOR_MOCK["matched_skills"],
+                            "missing_keywords": _EVALUATOR_MOCK["missing_keywords"],
                         }
                         for idx in range(count)
                     ]
@@ -173,6 +177,25 @@ class MockProvider(LLMProvider):
             return {
                 "original_bullet": _extract_original_bullet(prompt),
                 "optimized_variations": _BULLET_VARIATIONS,
+            }
+        if "cover_letter" in props:
+            return {
+                "cover_letter": (
+                    "Dear Hiring Team,\n\n"
+                    "With hands-on experience in Python, FastAPI, and PostgreSQL, I am excited to apply for this role "
+                    "(MOCK_AI mode response)."
+                )
+            }
+        if "questions" in props:
+            return {
+                "questions": [
+                    {
+                        "question": "Walk me through a FastAPI backend you scaled.",
+                        "category": "Technical",
+                        "focus_skill": "FastAPI",
+                        "star_outline": "Situation: Backend service. Task: Improve API latency. Action: Tuned SQL queries. Result: Measurable speed-up (MOCK_AI mode).",
+                    }
+                ]
             }
         if "contact" in props or "education" in props:
             return _JANE_DOE_PROFILE

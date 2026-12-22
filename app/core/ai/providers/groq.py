@@ -9,6 +9,7 @@ from app.core.ai.utils import (
     close_schema_objects,
     get_concurrency_gate,
     supports_strict_schema,
+    validate_response_schema,
 )
 from app.core.config import settings
 
@@ -73,12 +74,7 @@ class GroqProvider(LLMProvider):
         # validation as the final boundary.
         response_format = None
         if response_schema is not None:
-            if not isinstance(response_schema, dict):
-                raise ValueError(
-                    "response_schema must be a plain dict matching the OpenAPI "
-                    "subset accepted by Gemini's responseSchema (no Pydantic "
-                    "classes, $defs, anyOf, or type arrays). See app/core/ai/prompts.py."
-                )
+            validate_response_schema(response_schema)
             if self.model in _GPT_OSS_STRUCTURED_MODELS:
                 strict = supports_strict_schema(response_schema)
                 schema = (
@@ -133,7 +129,7 @@ class GroqProvider(LLMProvider):
         data = response.json()
         usage = data.get("usage", {})
         prompt_details = usage.get("prompt_tokens_details", {}) or {}
-        logger.debug(
+        logger.info(
             "Groq usage model=%s prompt=%s cached=%s completion=%s total=%s remaining_rpd=%s remaining_tpm=%s",
             self.model,
             usage.get("prompt_tokens"),
@@ -146,6 +142,10 @@ class GroqProvider(LLMProvider):
         try:
             message = data["choices"][0]["message"]
             raw_text = message.get("content") or ""
+            if not raw_text.strip():
+                raise RuntimeError(
+                    f"Groq model {self.model} returned empty content (usage={usage})."
+                )
             return clean_json_response(raw_text)
         except (KeyError, IndexError) as e:
             raise RuntimeError(f"Unexpected response structure from Groq API: {data}") from e

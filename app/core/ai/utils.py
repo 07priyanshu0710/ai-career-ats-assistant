@@ -21,6 +21,16 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.IGNORECASE)
 _FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 
+def validate_response_schema(response_schema: Any) -> None:
+    """Validate that response_schema is a plain OpenAPI-subset dict."""
+    if not isinstance(response_schema, dict):
+        raise ValueError(
+            "response_schema must be a plain dict matching the OpenAPI "
+            "subset accepted by Gemini's responseSchema (no Pydantic "
+            "classes, $defs, anyOf, or type arrays). See app/core/ai/prompts.py."
+        )
+
+
 def supports_strict_schema(schema: Dict[str, Any]) -> bool:
     """Whether every object property in the schema is marked required."""
     schema_type = schema.get("type")

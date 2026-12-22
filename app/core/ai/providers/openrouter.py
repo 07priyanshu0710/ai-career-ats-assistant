@@ -11,6 +11,7 @@ from app.core.ai.utils import (
     close_schema_objects,
     get_concurrency_gate,
     supports_strict_schema,
+    validate_response_schema,
 )
 from app.core.config import settings
 from app.core.http import execute_with_retry
@@ -84,12 +85,7 @@ class OpenRouterProvider(LLMProvider):
         response_format = None
         use_require_parameters = False
         if response_schema is not None:
-            if not isinstance(response_schema, dict):
-                raise ValueError(
-                    "response_schema must be a plain dict matching the OpenAPI "
-                    "subset accepted by Gemini's responseSchema (no Pydantic "
-                    "classes, $defs, anyOf, or type arrays). See app/core/ai/prompts.py."
-                )
+            validate_response_schema(response_schema)
             if self.strict_json_schema:
                 strict = supports_strict_schema(response_schema)
                 schema = (
@@ -166,7 +162,30 @@ class OpenRouterProvider(LLMProvider):
             async with get_concurrency_gate("openrouter", settings.OPENROUTER_MAX_CONCURRENCY):
                 # Keep retries conservative (1 retry) so free-tier daily quota
                 # is not consumed by repeated failed attempts.
-                response = await execute_with_retry(_do_post, max_retries=1)
+                try:
+                    response = await execute_with_retry(_do_post, max_retries=1)
+                except httpx.HTTPStatusError as first_err:
+                    # Many :free OpenRouter endpoints reject response_format or
+                    # provider.require_parameters with HTTP 400. Retry once with
+                    # prompt-guided JSON only so extract_json can parse the output.
+                    if first_err.response.status_code == 400 and "response_format" in payload:
+                        logger.warning(
+                            "OpenRouter returned 400 with response_format; retrying once without response_format."
+                        )
+                        payload = dict(payload)
+                        payload.pop("response_format", None)
+                        if use_require_parameters:
+                            payload.pop("provider", None)
+                            if response_schema is not None:
+                                retry_messages = [dict(m) for m in messages]
+                                retry_messages[-1]["content"] = (
+                                    f"{retry_messages[-1]['content']}\n\n{SCHEMA_GUIDANCE}"
+                                    f"{json.dumps(response_schema, separators=(',', ':'))}"
+                                )
+                                payload["messages"] = retry_messages
+                        response = await execute_with_retry(_do_post, max_retries=1)
+                    else:
+                        raise
         except httpx.HTTPStatusError as e:
             raise RuntimeError(
                 f"OpenRouter API error (status {e.response.status_code}): {e.response.text}"
@@ -176,7 +195,7 @@ class OpenRouterProvider(LLMProvider):
         usage = data.get("usage", {}) or {}
         choice = (data.get("choices") or [{}])[0]
         finish_reason = choice.get("finish_reason")
-        logger.debug(
+        logger.info(
             "OpenRouter usage model=%s finish=%s prompt=%s completion=%s total=%s remaining=%s",
             data.get("model", self.model),
             finish_reason,

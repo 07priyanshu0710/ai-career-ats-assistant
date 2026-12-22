@@ -92,19 +92,16 @@ async def lifespan(app: FastAPI):
     await close_vector_client()
 
 
-app = FastAPI(
-    title=settings.APP_NAME,
-    openapi_url="/openapi.json",
-    docs_url="/docs",
-    redoc_url="/redoc",
-    lifespan=lifespan
-)
+app = FastAPI(title=settings.APP_NAME, lifespan=lifespan)
+
 
 # Bound upload bodies before FastAPI's multipart parser runs.
 app.add_middleware(
     UploadBodyLimitMiddleware,
     max_file_bytes=settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024,
 )
+
+
 # Enable CORS middleware for frontend communication. Added last so even early
 # upload-limit responses receive the configured CORS headers.
 app.add_middleware(

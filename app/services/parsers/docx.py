@@ -13,6 +13,8 @@ _MAX_DECOMPRESSED_BYTES = 100 * 1024 * 1024
 
 def _guard_zip_bomb(file_bytes: bytes) -> None:
     """Rejects DOCX archives whose parts would decompress past the safety cap."""
+    if not file_bytes.startswith(b"PK\x03\x04"):
+        raise ValueError("Invalid DOCX (ZIP) file header.")
     try:
         with zipfile.ZipFile(io.BytesIO(file_bytes)) as archive:
             total_uncompressed = sum(info.file_size for info in archive.infolist())
@@ -67,18 +69,20 @@ class DocxParser(BaseParser):
     """
     Parses body paragraphs, tables, and embedded hyperlink URLs from DOCX documents.
     """
-    def extract_text(self, file_bytes: bytes) -> str:
+    def parse(self, file_bytes: bytes) -> tuple[str, dict]:
+        """Extract text, embedded hyperlinks, and layout metadata in a single pass."""
         if not file_bytes:
-            return ""
+            return "", {}
 
-        file_stream = io.BytesIO(file_bytes)
         _guard_zip_bomb(file_bytes)
-        doc = docx.Document(file_stream)
+        doc = docx.Document(io.BytesIO(file_bytes))
         rels = doc.part.rels
         full_text = []
+        words = 0
 
         # Extract text from document paragraphs
         for para in doc.paragraphs:
+            words += len(para.text.split())
             text = _extract_paragraph_text_with_links(para, rels)
             if text:
                 full_text.append(text)
@@ -101,4 +105,23 @@ class DocxParser(BaseParser):
                 if row_text:
                     full_text.append(" | ".join(row_text))
 
-        return "\n\n".join(full_text)
+        has_headers_or_footers = any(
+            any(p.text.strip() for p in sec.header.paragraphs)
+            or any(p.text.strip() for p in sec.footer.paragraphs)
+            for sec in doc.sections
+        )
+        layout = {
+            "format": "docx",
+            "table_count": len(doc.tables),
+            "paragraph_count": len(doc.paragraphs),
+            "has_headers_or_footers": has_headers_or_footers,
+            "word_count": words,
+        }
+        return "\n\n".join(full_text), layout
+
+    def extract_text(self, file_bytes: bytes) -> str:
+        return self.parse(file_bytes)[0]
+
+    def inspect_layout(self, file_bytes: bytes) -> dict:
+        """Inspect DOCX tables, headers/footers, paragraphs, and word counts."""
+        return self.parse(file_bytes)[1]
