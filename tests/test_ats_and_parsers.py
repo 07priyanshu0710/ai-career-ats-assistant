@@ -141,3 +141,19 @@ def test_deterministic_ats_scoring_with_and_without_layout():
         layout_diagnostics=None,
     )
     assert partial["deterministic_score"] == 22.2
+
+
+
+def test_jd_alias_matching_ignores_dotted_suffixes():
+    assert compute_jd_overlap({"summary": "Built apps with Next.js"}, "JavaScript")["missing_keywords"] == ["javascript"]
+    assert compute_jd_overlap({"summary": "Built apps with JS"}, "JavaScript")["matched_skills"] == ["javascript"]
+
+
+@pytest.mark.parametrize("partial", [{"start_date": "2020-01"}, {"end_date": "Present"}])
+def test_ats_experience_dates_require_both_endpoints(partial):
+    full = {"start_date": "2020-01", "end_date": "Present"}
+    incomplete = compute_deterministic_ats_signals({"experience": [partial]})
+    complete = compute_deterministic_ats_signals({"experience": [full]})
+    assert any("missing start or end dates" in w for w in incomplete["parsability_warnings"])
+    assert not any("dates" in w for w in complete["parsability_warnings"])
+    assert incomplete["deterministic_score"] < complete["deterministic_score"]

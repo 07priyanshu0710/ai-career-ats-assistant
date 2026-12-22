@@ -106,6 +106,15 @@ def test_resume_patch_profile_two_phase_reindex_and_truncation_flag():
             assert up.json()["text_truncated"] is True
             resume_id = up.json()["id"]
 
+        ats_url = f"/api/v1/resumes/{resume_id}/ats-feedback"
+        ats_payload = {
+            "score": 70, "formatting_feedback": "Good", "skills_feedback": "Good",
+            "completeness_feedback": "Good", "suggestions": ["Add metrics"],
+        }
+        with patch("app.services.ats.get_llm_provider") as factory:
+            factory.return_value.generate = AsyncMock(return_value=json.dumps(ats_payload))
+            assert client.post(ats_url, headers=owner_h).json()["score"] == 70
+
         updated_profile = {
             "name": "Alice Updated",
             "summary": "Senior Backend Engineer",
@@ -132,6 +141,13 @@ def test_resume_patch_profile_two_phase_reindex_and_truncation_flag():
             assert resp.json()["parsed_profile"]["name"] == "Alice Updated"
             mock_vdb.upsert_chunks.assert_awaited_once()
             mock_vdb.delete_resume_points.assert_awaited_once_with(resume_id=resume_id, exclude_ids={"new-1"})
+
+        assert resp.json()["ats_feedback"] is None
+        assert client.get(f"/api/v1/resumes/{resume_id}", headers=owner_h).json()["ats_feedback"] is None
+        with patch("app.services.ats.get_llm_provider") as factory:
+            factory.return_value.generate = AsyncMock(return_value=json.dumps({**ats_payload, "score": 85}))
+            assert client.post(ats_url, headers=owner_h).json()["score"] == 85
+            assert "Alice Updated" in factory.return_value.generate.call_args.kwargs["prompt"]
 
         summary = build_candidate_summary(updated_profile)
         assert "Project: ATS Engine [FastAPI]" in summary and "Certifications: AWS SAA" in summary
@@ -196,6 +212,10 @@ def test_account_me_delete_cleans_vectors_and_revokes_token():
             mock_vdb.delete_resume_points.assert_awaited_once_with(resume_id=resume_id)
 
         assert client.get("/api/v1/auth/me", headers=headers).status_code == 401
+        other_token = register_and_login(client, f'acct-other-{uuid.uuid4()}@example.com')
+        other_headers = {"Authorization": f"Bearer {other_token}"}
+        # Ownership checks return 403 for an existing row, even one with no owner.
+        assert client.get(f"/api/v1/resumes/{resume_id}", headers=other_headers).status_code == 404
 
 
 def test_endpoints_auth_ownership_validation_and_eval_failure():
@@ -251,6 +271,57 @@ def test_endpoints_auth_ownership_validation_and_eval_failure():
         assert len(hist) == 1 and hist[0]["match_score"] == 82.0
         assert client.delete(f"/api/v1/resumes/{resume_id}/match-history/{hist[0]['id']}", headers=owner_h).status_code == 204
         assert client.get(f"/api/v1/resumes/{resume_id}/match-history", headers=owner_h).json() == []
+        with patch("app.api.endpoints.resumes.app_graph") as graph, \
+             patch("app.api.endpoints.resumes._consume_daily_ai_budget") as consume:
+            graph.ainvoke = AsyncMock()
+            rematch = client.post(
+                f"/api/v1/resumes/{resume_id}/match-jd",
+                json={"job_description": "Python Kubernetes"},
+                headers=owner_h,
+            )
+            assert rematch.status_code == 200 and rematch.json() == ok.json()
+            graph.ainvoke.assert_not_awaited()
+            consume.assert_not_called()
+        restored = client.get(f"/api/v1/resumes/{resume_id}/match-history", headers=owner_h).json()
+        assert len(restored) == 1 and restored[0]["match_score"] == 82.0
+
+
+
+@pytest.mark.parametrize(("tool", "empty", "valid"), [
+    ("cover-letter", {"cover_letter": "  "}, {"cover_letter": "Dear hiring team."}),
+    ("interview-prep", {"questions": []}, {"questions": [
+        {"question": "How?", "category": "Technical", "focus_skill": "Python", "star_outline": "Built APIs."},
+    ]}),
+])
+def test_empty_career_tool_output_is_not_cached_or_charged(tool, empty, valid):
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {register_and_login(client, f'empty-{uuid.uuid4()}@example.com')}"}
+        resume_id = upload_sample_resume(client, headers)
+        url = f"/api/v1/resumes/{resume_id}/{tool}"
+        with patch("app.api.endpoints.resumes.get_llm_provider") as factory, \
+             patch("app.api.endpoints.resumes._consume_daily_ai_budget") as consume:
+            generate = AsyncMock(side_effect=[json.dumps(empty), json.dumps(valid)])
+            factory.return_value.generate = generate
+            payload = {"job_description": "Python development"}
+            assert client.post(url, json=payload, headers=headers).status_code == 503
+            consume.assert_not_called()
+            assert client.post(url, json=payload, headers=headers).json() == valid
+            assert generate.await_count == 2
+            consume.assert_called_once()
+
+
+def test_docx_tailoring_only_replaces_original_occurrences():
+    from app.services.docx_export import build_ats_resume_docx
+
+    data = {"experience": [{"description": "Built APIs\nAdded caching\nAdded caching"}]}
+    rewrites = [
+        {"original": "Built APIs", "rewritten": "Built APIs and Added caching"},
+        {"original": "Added caching", "rewritten": "Reduced latency with caching"},
+    ]
+    document = docx.Document(io.BytesIO(build_ats_resume_docx(data, rewrites)))
+    assert [p.text for p in document.paragraphs if p.style.name == "List Bullet"] == [
+        "Built APIs and Added caching", "Reduced latency with caching", "Added caching",
+    ]
 
 
 def test_career_kit_docx_export_and_tracker_validation():

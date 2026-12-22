@@ -11,6 +11,7 @@ from fastapi.responses import Response
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.workflow import app_graph, build_candidate_summary
 from app.api.deps import get_current_user, get_owned_resume
@@ -371,6 +372,10 @@ async def update_resume_profile(
     if not parsed_data.get("name") or str(parsed_data.get("name")).lower() in ("unknown", "null", "none"):
         parsed_data["name"] = "Candidate"
 
+    if resume.parsed_data != parsed_data:
+        resume.ats_feedback = None
+        # Write the invalidation even if separate ATS evaluation is still in flight.
+        flag_modified(resume, "ats_feedback")
     resume.parsed_data = parsed_data
     summary_text = build_candidate_summary(parsed_data)
     raw_text = (resume.raw_text or "").strip()
@@ -522,7 +527,15 @@ async def get_resume_ats_feedback(
         except ValidationError:
             pass
 
-    _check_daily_ai_budget(resume.user_id or 0)
+    resume_id = resume.id
+    parsed_data = resume.parsed_data
+    user_id = resume.user_id or 0
+    ran_evaluation = False
+
+    def check_evaluation_budget() -> None:
+        nonlocal ran_evaluation
+        _check_daily_ai_budget(user_id)
+        ran_evaluation = True
 
     existing_layout_warnings = (
         [
@@ -536,8 +549,10 @@ async def get_resume_ats_feedback(
     ats_service = ATSService()
     try:
         feedback = await ats_service.generate_ats_feedback(
-            parsed_data=resume.parsed_data or {},
+            parsed_data=parsed_data or {},
             raw_text=resume.raw_text or "",
+            force=force,
+            before_evaluation=check_evaluation_budget,
         )
     except ATSGenerationError:
         raise HTTPException(
@@ -551,13 +566,17 @@ async def get_resume_ats_feedback(
 
     if not settings.MOCK_AI:
         try:
-            resume.ats_feedback = feedback
+            # Do not restore stale feedback if a profile edit committed during evaluation.
+            current = await db.get(Resume, resume_id, populate_existing=True, with_for_update=True)
+            if current is not None and current.parsed_data == parsed_data:
+                current.ats_feedback = feedback
             await db.commit()
         except Exception:
             await db.rollback()
-            logger.warning("Failed to persist ATS feedback for resume %s", resume.id)
+            logger.warning("Failed to persist ATS feedback for resume %s", resume_id)
 
-    _consume_daily_ai_budget(resume.user_id or 0)
+    if ran_evaluation:
+        _consume_daily_ai_budget(user_id)
     return feedback
 
 
@@ -584,40 +603,42 @@ async def match_resume_to_jd(
         f"{match_in.job_description.strip()}",
     )
     cached = _endpoint_cache.get(jd_cache_key)
+    resume_id = resume.id
+    user_id = resume.user_id or 0
     if cached is not None:
-        return JDMatchResponse.model_validate(cached)
+        result = JDMatchResponse.model_validate(cached)
+    else:
+        _check_daily_ai_budget(user_id)
 
-    _check_daily_ai_budget(resume.user_id or 0)
-
-    agent_output = await app_graph.ainvoke(
-        {
-            "parsed_json": resume.parsed_data or {},
-            "job_description": match_in.job_description,
-            "raw_text": resume.raw_text or "",
-        }
-    )
-    if agent_output.get("evaluation_failed", False):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Job compatibility evaluation is temporarily unavailable.",
+        agent_output = await app_graph.ainvoke(
+            {
+                "parsed_json": resume.parsed_data or {},
+                "job_description": match_in.job_description,
+                "raw_text": resume.raw_text or "",
+            }
         )
+        if agent_output.get("evaluation_failed", False):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Job compatibility evaluation is temporarily unavailable.",
+            )
 
-    result = JDMatchResponse(
-        match_score=agent_output.get("match_score", 0.0),
-        evaluation_reasoning=agent_output.get("evaluation_reasoning", ""),
-        deterministic_score=agent_output.get("deterministic_score"),
-        matched_skills=agent_output.get("matched_skills", []),
-        missing_keywords=agent_output.get("missing_keywords", []),
-    )
-    if not settings.MOCK_AI:
-        _endpoint_cache.put(jd_cache_key, result.model_dump())
+        result = JDMatchResponse(
+            match_score=agent_output.get("match_score", 0.0),
+            evaluation_reasoning=agent_output.get("evaluation_reasoning", ""),
+            deterministic_score=agent_output.get("deterministic_score"),
+            matched_skills=agent_output.get("matched_skills", []),
+            missing_keywords=agent_output.get("missing_keywords", []),
+        )
+        if not settings.MOCK_AI:
+            _endpoint_cache.put(jd_cache_key, result.model_dump())
 
     try:
         jd_clean = match_in.job_description.strip()
         preview = jd_clean[:100] + ("..." if len(jd_clean) > 100 else "")
         db.add(
             JDEvaluation(
-                resume_id=resume.id,
+                resume_id=resume_id,
                 user_id=current_user.id,
                 jd_hash=hashlib.sha256(jd_clean.encode("utf-8")).hexdigest(),
                 job_description_preview=preview,
@@ -632,9 +653,10 @@ async def match_resume_to_jd(
         await db.commit()
     except Exception:
         await db.rollback()
-        logger.warning("Failed to persist JD match history for resume %s", resume.id)
+        logger.warning("Failed to persist JD match history for resume %s", resume_id)
 
-    _consume_daily_ai_budget(resume.user_id or 0)
+    if cached is None:
+        _consume_daily_ai_budget(user_id)
     return result
 
 
@@ -885,6 +907,7 @@ async def _run_jd_generation(
     system_prompt: str,
     schema: Dict[str, Any],
     response_model_cls,
+    has_content,
     error_detail: str,
 ):
     reject_if_limited(llm_limiter, request, "Too many AI requests from this client. Try again later.")
@@ -898,7 +921,9 @@ async def _run_jd_generation(
     cache_key = _cache_key(cache_prefix, cache_raw)
     cached = _endpoint_cache.get(cache_key)
     if cached is not None:
-        return response_model_cls.model_validate(cached)
+        cached_result = response_model_cls.model_validate(cached)
+        if has_content(cached_result):
+            return cached_result
 
     _check_daily_ai_budget(resume.user_id or 0)
     try:
@@ -909,6 +934,8 @@ async def _run_jd_generation(
             response_schema=schema,
         )
         result = response_model_cls.model_validate(extract_json(raw))
+        if not has_content(result):
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=error_detail)
         if not settings.MOCK_AI:
             _endpoint_cache.put(cache_key, result.model_dump())
         _consume_daily_ai_budget(resume.user_id or 0)
@@ -931,7 +958,7 @@ async def generate_cover_letter(
         f"{resume.id}||{json.dumps(resume.parsed_data or {}, sort_keys=True)}||"
         f"{req.company_name or ''}||{req.role_title or ''}||{req.tone}||{req.job_description.strip()}"
     )
-    result = await _run_jd_generation(
+    return await _run_jd_generation(
         request=request,
         resume=resume,
         job_description=req.job_description,
@@ -947,14 +974,9 @@ async def generate_cover_letter(
         system_prompt=cover_letter_system_prompt(),
         schema=COVER_LETTER_SCHEMA,
         response_model_cls=CoverLetterResponse,
+        has_content=lambda result: bool(result.cover_letter.strip()),
         error_detail="Cover letter generation is temporarily unavailable.",
     )
-    if not result.cover_letter.strip():
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Cover letter generation is temporarily unavailable.",
-        )
-    return result
 
 
 @router.post("/{resume_id}/interview-prep", response_model=InterviewPrepResponse)
@@ -965,7 +987,7 @@ async def generate_interview_prep(
 ):
     """Generate tailored interview questions and STAR talking points grounded in the resume."""
     cache_raw = f"{resume.id}||{json.dumps(resume.parsed_data or {}, sort_keys=True)}||{req.job_description.strip()}"
-    result = await _run_jd_generation(
+    return await _run_jd_generation(
         request=request,
         resume=resume,
         job_description=req.job_description,
@@ -978,11 +1000,6 @@ async def generate_interview_prep(
         system_prompt=interview_prep_system_prompt(),
         schema=INTERVIEW_PREP_SCHEMA,
         response_model_cls=InterviewPrepResponse,
+        has_content=lambda result: bool(result.questions),
         error_detail="Interview preparation generation is temporarily unavailable.",
     )
-    if not result.questions:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Interview preparation generation is temporarily unavailable.",
-        )
-    return result

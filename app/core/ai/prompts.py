@@ -9,10 +9,11 @@ fabrication, untrusted-data handling) are defined once and reused.
 import re
 from typing import Dict, List
 
+# Stop at the next angle bracket to avoid rescanning input after unclosed tags.
 _FENCE_TAG_RE = re.compile(
     r"</?\s*(resume_text|structured_profile|raw_text|layout_diagnostics|context|"
     r"conversation_history|query|job_description|job_descriptions|candidate_profile|"
-    r"keyword_overlap|original_bullet_point|original_bullet_points|target_job_description)\b[^>]*>",
+    r"keyword_overlap|original_bullet_point|original_bullet_points|target_job_description)\b[^<>]*>?",
     re.IGNORECASE,
 )
 

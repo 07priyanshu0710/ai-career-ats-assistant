@@ -1,7 +1,7 @@
 import hashlib
 import json
 import logging
-from typing import Dict, Any
+from typing import Any, Callable, Dict
 from app.agents.workflow import build_candidate_summary
 from app.core.ai.factory import get_llm_provider
 from app.core.ai.prompts import (
@@ -36,6 +36,9 @@ class ATSService:
         parsed_data: Dict[str, Any],
         raw_text: str = "",
         layout_diagnostics: Dict[str, Any] | None = None,
+        *,
+        force: bool = False,
+        before_evaluation: Callable[[], None] | None = None,
     ) -> Dict[str, Any]:
         """
         Evaluates a resume's structure, skills, and formatting, returning an ATSFeedbackResponse.
@@ -49,10 +52,13 @@ class ATSService:
             ).encode("utf-8")
         ).hexdigest()
 
-        cached = _ats_cache.get(cache_key)
+        cached = None if force else _ats_cache.get(cache_key)
         if cached is not None:
             logger.info("Returning cached ATS feedback for resume content key %s", cache_key)
             return cached
+
+        if before_evaluation is not None:
+            before_evaluation()
 
         det = compute_deterministic_ats_signals(
             parsed_data=parsed_data,

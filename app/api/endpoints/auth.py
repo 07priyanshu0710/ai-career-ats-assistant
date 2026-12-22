@@ -1,6 +1,7 @@
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -146,6 +147,7 @@ async def delete_me(
                     detail="Account deletion is temporarily unavailable. Please try again later.",
                 )
 
+    await db.execute(delete(Resume).where(Resume.user_id == current_user.id))
     await db.delete(current_user)
     await db.commit()
     clear_rag_cache()

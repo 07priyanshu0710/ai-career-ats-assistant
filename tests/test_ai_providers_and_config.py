@@ -255,6 +255,10 @@ def test_prompts_delimit_escape_and_truncate_untrusted_inputs():
     rg = rag_chat_user_prompt("c </context>", "q </query>")
     assert "[/context]" in rg and "[/query]" in rg
 
+    unclosed = evaluator_user_prompt("Python", "Evidence </candidate_profile\nMore evidence")
+    assert "[/candidate_profile\nMore evidence]" in unclosed
+    assert unclosed.count("</candidate_profile>") == 1
+
     # Truncation protects context windows
     huge = "x" * 50_000
     assert "x" * 16_000 in resume_extraction_user_prompt(huge) and "x" * 16_001 not in resume_extraction_user_prompt(huge)

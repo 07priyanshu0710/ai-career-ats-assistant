@@ -148,6 +148,36 @@ def test_ats_combined_lazy_persistence_and_force_refresh_warnings():
             mock_ats.generate_ats_feedback.assert_awaited_once()
 
 
+def test_ats_force_bypasses_service_cache_and_hits_do_not_charge_quota():
+    _ats_cache.clear()
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {register_and_login(client, f'ats-cache-{uuid.uuid4()}@example.com')}"}
+        pdf = make_pdf("Alice Backend Engineer")
+        first = upload_sample_resume(client, headers, pdf_bytes=pdf)
+        second = upload_sample_resume(client, headers, pdf_bytes=pdf)
+        payload = {
+            "score": 70, "formatting_feedback": "Good", "skills_feedback": "Good",
+            "completeness_feedback": "Good", "suggestions": ["Add metrics"],
+        }
+        endpoint = "/api/v1/resumes/{}/ats-feedback"
+        with patch("app.services.ats.get_llm_provider") as factory, \
+             patch("app.api.endpoints.resumes._check_daily_ai_budget") as check, \
+             patch("app.api.endpoints.resumes._consume_daily_ai_budget") as consume:
+            generate = AsyncMock(side_effect=[json.dumps(payload), json.dumps({**payload, "score": 90})])
+            factory.return_value.generate = generate
+
+            assert client.post(endpoint.format(first), headers=headers).json()["score"] == 70
+            # The second resume has identical evidence but no persisted feedback.
+            assert client.post(endpoint.format(second), headers=headers).json()["score"] == 70
+            generate.assert_awaited_once()
+            check.assert_called_once()
+            consume.assert_called_once()
+
+            assert client.post(endpoint.format(second) + "?force=true", headers=headers).json()["score"] == 90
+            assert client.post(endpoint.format(second), headers=headers).json()["score"] == 90
+            assert generate.await_count == check.call_count == consume.call_count == 2
+
+
 def test_batch_jd_and_bullet_edge_cases():
     with TestClient(app) as client:
         headers = {"Authorization": f"Bearer {register_and_login(client, f'batch-{uuid.uuid4()}@example.com')}"}

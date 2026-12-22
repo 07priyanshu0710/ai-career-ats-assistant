@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import AuthView from './components/AuthView';
 import ResumeUploader from './components/ResumeUploader';
 import ResumeList from './components/ResumeList';
@@ -44,6 +44,7 @@ export default function App() {
   const [sharedTargetJD, setSharedTargetJD] = useState('');
   const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
   const [accountError, setAccountError] = useState('');
+  const sessionGeneration = useRef(0);
 
   const selectActiveResume = (resumeObj) => {
     setActiveResume(resumeObj);
@@ -57,17 +58,33 @@ export default function App() {
   useEffect(() => {
     const token = getAuthToken();
     if (!token) return;
+    const generation = sessionGeneration.current;
+    let cancelled = false;
+    const isCurrentSession = () =>
+      !cancelled && sessionGeneration.current === generation && getAuthToken() === token;
+
     setIsAuthenticated(true);
-    authApi.me().then((me) => setUserEmail(me?.email || '')).catch(() => {});
+    authApi.me().then((me) => {
+      if (isCurrentSession()) setUserEmail(me?.email || '');
+    }).catch(() => {});
     const savedId = localStorage.getItem(ACTIVE_RESUME_KEY);
     if (savedId) {
-      resumeApi.get(savedId).then(setActiveResume).catch(() => localStorage.removeItem(ACTIVE_RESUME_KEY));
+      const isCurrentSelection = () =>
+        isCurrentSession() && localStorage.getItem(ACTIVE_RESUME_KEY) === savedId;
+      resumeApi.get(savedId).then((resume) => {
+        if (isCurrentSelection()) setActiveResume(resume);
+      }).catch(() => {
+        if (isCurrentSelection()) localStorage.removeItem(ACTIVE_RESUME_KEY);
+      });
     }
+    return () => { cancelled = true; };
   }, []);
 
   // Expired/invalid session (401 from API) returns user to login view
   useEffect(() => {
     const onAuthExpired = () => {
+      sessionGeneration.current += 1;
+      setSharedTargetJD('');
       removeAuthToken();
       localStorage.removeItem(ACTIVE_RESUME_KEY);
       setIsAuthenticated(false);
@@ -82,12 +99,15 @@ export default function App() {
   }, []);
 
   const handleLoginSuccess = (email) => {
+    sessionGeneration.current += 1;
     setUserEmail(email);
     setSessionExpired(false);
     setIsAuthenticated(true);
   };
 
   const handleLogout = () => {
+    sessionGeneration.current += 1;
+    setSharedTargetJD('');
     removeAuthToken();
     localStorage.removeItem(ACTIVE_RESUME_KEY);
     setIsAuthenticated(false);
@@ -116,9 +136,13 @@ export default function App() {
   };
 
   const handleProfileSaved = (updatedDetail) => {
-    selectActiveResume({
-      ...updatedDetail,
-      text_truncated: activeResume?.text_truncated || false,
+    setActiveResume((current) => {
+      if (current?.id !== updatedDetail.id) return current;
+      return {
+        ...updatedDetail,
+        text_truncated: updatedDetail.text_truncated ?? current.text_truncated ?? false,
+        atsRevision: (current.atsRevision ?? 0) + 1,
+      };
     });
     setLibraryRefreshKey((prev) => prev + 1);
   };
@@ -317,7 +341,7 @@ export default function App() {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
               <div className="lg:col-span-6">
                 <ATSFeedbackView
-                  key={`ats-${activeResume.id}`}
+                  key={`ats-${activeResume.id}-${activeResume.atsRevision ?? 0}`}
                   resumeId={activeResume.id}
                   initialFeedback={activeResume.ats_feedback || null}
                 />

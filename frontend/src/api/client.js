@@ -39,7 +39,7 @@ export async function request(endpoint, options = {}) {
     headers,
   });
 
-  if (response.status === 401 && endpoint !== '/auth/token') {
+  if (response.status === 401 && endpoint !== '/auth/token' && token === getAuthToken()) {
     removeAuthToken();
     // Let the app react (e.g. return to the login view) instead of leaving
     // the user on a dashboard whose requests keep failing.
@@ -153,8 +153,10 @@ export const resumeApi = {
       body: JSON.stringify({ tailored_bullets: tailoredBullets }),
     });
     if (res.status === 401) {
-      removeAuthToken();
-      window.dispatchEvent(new Event('auth:expired'));
+      if (token === getAuthToken()) {
+        removeAuthToken();
+        window.dispatchEvent(new Event('auth:expired'));
+      }
       throw new Error('Session expired. Please sign in again.');
     }
     if (!res.ok) {

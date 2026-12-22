@@ -12,13 +12,27 @@ def _apply_bullet_replacements(
 ) -> str:
     if not text or not replacements:
         return text
-    out = text
+    edits: list[tuple[int, int, str]] = []
     for item in replacements:
         orig = (item.get("original") or "").strip()
         rewritten = (item.get("rewritten") or "").strip()
-        if orig and rewritten and orig in out:
-            out = out.replace(orig, rewritten, 1)
-    return out
+        if not orig or not rewritten:
+            continue
+        start = text.find(orig)
+        while start != -1:
+            end = start + len(orig)
+            if all(end <= lo or start >= hi for lo, hi, _ in edits):
+                edits.append((start, end, rewritten))
+                break
+            start = text.find(orig, start + 1)
+
+    parts = []
+    cursor = 0
+    for start, end, rewritten in sorted(edits):
+        parts.extend((text[cursor:start], rewritten))
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def build_ats_resume_docx(

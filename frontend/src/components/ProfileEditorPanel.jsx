@@ -47,20 +47,27 @@ function normalizeProfile(raw) {
 }
 
 function splitCsv(text) {
-  return text
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  return Array.from(text.matchAll(/ *(?:"((?:[^"]|"")*)" *|([^,]*))(?:,|$)/g),
+    ([, quoted, plain]) => quoted === undefined ? plain.trim() : quoted.replace(/""/g, '"')
+  ).filter(Boolean);
+}
+
+function joinCsv(entries) {
+  return entries.map((entry) =>
+    /[",]/.test(entry) || entry !== entry.trim()
+      ? `"${entry.replace(/"/g, '""')}"`
+      : entry
+  ).join(', ');
 }
 
 export default function ProfileEditorPanel({ resumeId, parsedProfile, onSaved, onClose }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(() => normalizeProfile(parsedProfile));
   const [hardSkillsText, setHardSkillsText] = useState(() =>
-    normalizeProfile(parsedProfile).skills.hard_skills.join(', ')
+    joinCsv(normalizeProfile(parsedProfile).skills.hard_skills)
   );
   const [softSkillsText, setSoftSkillsText] = useState(() =>
-    normalizeProfile(parsedProfile).skills.soft_skills.join(', ')
+    joinCsv(normalizeProfile(parsedProfile).skills.soft_skills)
   );
   const [certsText, setCertsText] = useState(() =>
     normalizeProfile(parsedProfile).certifications.join(', ')
@@ -87,8 +94,8 @@ export default function ProfileEditorPanel({ resumeId, parsedProfile, onSaved, o
   const startEditing = () => {
     const fresh = normalizeProfile(parsedProfile);
     setDraft(fresh);
-    setHardSkillsText(fresh.skills.hard_skills.join(', '));
-    setSoftSkillsText(fresh.skills.soft_skills.join(', '));
+    setHardSkillsText(joinCsv(fresh.skills.hard_skills));
+    setSoftSkillsText(joinCsv(fresh.skills.soft_skills));
     setCertsText(fresh.certifications.join(', '));
     setError('');
     setEditing(true);
@@ -135,7 +142,7 @@ export default function ProfileEditorPanel({ resumeId, parsedProfile, onSaved, o
           : splitCsv(String(proj.technologies || '')),
         url: (proj.url || '').trim() || null,
       })),
-      certifications: splitCsv(certsText),
+      certifications: certsText.split(',').map((entry) => entry.trim()).filter(Boolean),
     };
 
     try {
@@ -633,7 +640,7 @@ export default function ProfileEditorPanel({ resumeId, parsedProfile, onSaved, o
                       placeholder="Technologies (comma-separated)"
                       value={
                         Array.isArray(proj.technologies)
-                          ? proj.technologies.join(', ')
+                          ? joinCsv(proj.technologies)
                           : proj.technologies || ''
                       }
                       onChange={(e) => updateListField('projects', idx, 'technologies', e.target.value)}

@@ -135,6 +135,7 @@ export default function ResumeList({ activeResumeId, refreshKey = 0, onSelect, o
                 tabIndex={0}
                 onClick={() => handleSelect(resume.id)}
                 onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     handleSelect(resume.id);

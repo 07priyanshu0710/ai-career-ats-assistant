@@ -120,6 +120,10 @@ def merge_keywords(llm_items: List[str], det_items: List[str], limit: int = 12) 
     return merged
 
 
+def _alias_pattern(alias: str) -> str:
+    return r"(?<![a-z0-9.])" + re.escape(alias) + r"(?![a-z0-9])"
+
+
 def _extract_jd_terms(job_description: str) -> List[str]:
     jd_raw = job_description or ""
     jd_lower = jd_raw.lower()
@@ -132,8 +136,7 @@ def _extract_jd_terms(job_description: str) -> List[str]:
     # Check alias keys as whole words/tokens first so "k8s" / "aws" / "postgres" match
     # without matching dotted suffixes like ".js" inside "Node.js".
     for alias, canonical in SKILL_ALIASES.items():
-        pattern = r"(?<![a-z0-9.])" + re.escape(alias) + r"(?![a-z0-9])"
-        if re.search(pattern, jd_lower) and canonical not in seen:
+        if re.search(_alias_pattern(alias), jd_lower) and canonical not in seen:
             seen.add(canonical)
             found.append(canonical)
 
@@ -221,7 +224,7 @@ def compute_jd_overlap(
         if not (in_skills or in_blob):
             # Also check aliases that map to this canonical term inside evidence_blob
             for alias, canonical in SKILL_ALIASES.items():
-                if canonical == term and re.search(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])", evidence_blob):
+                if canonical == term and re.search(_alias_pattern(alias), evidence_blob):
                     in_blob = True
                     break
         if in_skills or in_blob:
@@ -267,11 +270,12 @@ def compute_deterministic_ats_signals(
 
     if experience:
         score += 20
-        dated = sum(1 for e in experience if isinstance(e, dict) and (e.get("start_date") or e.get("end_date")))
+        dated = sum(1 for e in experience if isinstance(e, dict) and e.get("start_date") and e.get("end_date"))
         if dated == len(experience):
             score += 10
-        elif dated > 0:
-            score += 5
+        elif any(isinstance(e, dict) and (e.get("start_date") or e.get("end_date")) for e in experience):
+            if dated > 0:
+                score += 5
             warnings.append("Some experience entries are missing start or end dates.")
         else:
             warnings.append("Experience entries lack employment dates (YYYY-MM).")
